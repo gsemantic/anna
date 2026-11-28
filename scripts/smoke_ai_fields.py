@@ -2,6 +2,7 @@
 
 import os
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -9,6 +10,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
 def main() -> int:
+    tmp = tempfile.mkdtemp(prefix="anna-cfg-")
+    os.environ["XDG_CONFIG_HOME"] = tmp
+
     from PySide6.QtWidgets import QApplication
 
     app = QApplication(sys.argv)  # noqa: F841
@@ -22,8 +26,8 @@ def main() -> int:
     ai = win.ai
     fields = {
         "provider": ai.provider,
+        "manage": ai.btn_manage,
         "model": ai.model,
-        "api_key": ai.api_key,
         "mode": ai.mode,
         "prompt": ai.prompt,
         "run": ai.run,

@@ -26,7 +26,8 @@ DEFAULTS: dict[str, Any] = {
     "active_profile": "default",
     "grid": {"enabled": True, "cell": 20, "snap": True},
     "windows": {},
-    "ai": {"provider": "openai", "model": "gpt-image-1"},
+    # Подключения к AI: список именованных записей и имя активной.
+    "ai": {"connections": [], "active": ""},
     "last_session": {},
 }
 

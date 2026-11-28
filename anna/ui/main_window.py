@@ -301,6 +301,9 @@ class MainWindow(QMainWindow):
             self._tool_actions[tool] = act
         self.canvas.toolChanged.connect(self._sync_tool_actions)
 
+        ai_menu = mb.addMenu("&AI")
+        ai_menu.addAction("Подключения...", self._open_ai_connections)
+
     def _sync_tool_actions(self, tool: str) -> None:
         """Отметить в меню тот инструмент, который активен сейчас."""
         for key, act in getattr(self, "_tool_actions", {}).items():
@@ -332,6 +335,11 @@ class MainWindow(QMainWindow):
                 act.blockSignals(False)
         self.workspace.update()
         self.statusBar().showMessage(f"Шаг сетки: {size} px", 2000)
+
+    # --- AI ---
+    def _open_ai_connections(self) -> None:
+        """Открыть диалог подключений и обновить список в панели AI."""
+        self.ai.open_connections()
 
     @staticmethod
     def _dock_title(win, key: str) -> str:

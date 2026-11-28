@@ -1,4 +1,9 @@
-"""Панель AI: генерация и редактирование через внешних провайдеров."""
+"""Панель AI: генерация через сохранённые подключения.
+
+Ключ и адрес больше не вводятся при каждом запуске: пользователь один раз
+сохраняет подключение под именем (см. диалог «Подключения…») и дальше
+выбирает нужное из списка.
+"""
 
 from __future__ import annotations
 
@@ -18,53 +23,74 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..ai.base import AIRequest, get_registry
-from ..ai.providers import register_default_providers
+from ..ai.base import AIRequest
+from ..ai.connections import ConnectionStore
+from ..ai.providers import ConnectionProvider
+from .ai_connections_dialog import AIConnectionsDialog
 
 
 class AIPanel(QWidget):
-    """Интерфейс к AI-провайдерам (с прокруткой, чтобы поля не сжимались)."""
+    """Интерфейс к AI: подключение из списка, промпт, размер, запуск."""
 
     def __init__(self, get_doc, on_result) -> None:
         super().__init__()
         self.get_doc = get_doc
         self.on_result = on_result
-        register_default_providers()
+        self.store = ConnectionStore()
 
+        # Список сохранённых подключений (по имени).
         self.provider = QComboBox()
-        self.provider.addItems(get_registry().names())
+        self.provider.setMinimumHeight(28)
+        self.provider.currentIndexChanged.connect(self._on_connection_changed)
+
+        self.btn_manage = QPushButton("…")
+        self.btn_manage.setFixedWidth(32)
+        self.btn_manage.setToolTip("Подключения: добавить, изменить, удалить")
+        self.btn_manage.clicked.connect(self.open_connections)
+
+        conn_row = QHBoxLayout()
+        conn_row.setContentsMargins(0, 0, 0, 0)
+        conn_row.addWidget(self.provider, 1)
+        conn_row.addWidget(self.btn_manage)
+        conn_box = QWidget()
+        conn_box.setLayout(conn_row)
+
+        # Модель можно переопределить для конкретного запуска.
         self.model = QLineEdit()
-        self.model.setPlaceholderText("модель (пусто = по умолчанию)")
-        self.api_key = QLineEdit()
-        self.api_key.setEchoMode(QLineEdit.Password)
-        self.api_key.setPlaceholderText("API ключ")
+        self.model.setMinimumHeight(28)
+        self.model.setPlaceholderText("модель из подключения")
+
+        self.info = QLabel("")
+        self.info.setWordWrap(True)
+        self.info.setStyleSheet("color: #a0a0a0;")
+
         self.prompt = QTextEdit()
         self.prompt.setPlaceholderText("Описание изображения...")
         self.prompt.setMinimumHeight(90)
+
         self.width = QSpinBox()
         self.width.setRange(64, 4096)
         self.width.setValue(1024)
         self.height = QSpinBox()
         self.height.setRange(64, 4096)
         self.height.setValue(1024)
+
         self.mode = QComboBox()
         self.mode.addItems(["generate", "edit"])
+        self.mode.setMinimumHeight(28)
+
         self.run = QPushButton("Запустить")
         self.run.setMinimumHeight(32)
         self.run.clicked.connect(self._run)
+
         self.status = QLabel("")
         self.status.setWordWrap(True)
-
-        # фиксируем минимальную высоту полей, чтобы QVBoxLayout их не сплющивал
-        for w in (self.provider, self.model, self.api_key, self.mode):
-            w.setMinimumHeight(28)
 
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
         form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
-        form.addRow("Провайдер", self.provider)
+        form.addRow("Подключение", conn_box)
         form.addRow("Модель", self.model)
-        form.addRow("API ключ", self.api_key)
         form.addRow("Режим", self.mode)
 
         size_row = QHBoxLayout()
@@ -78,6 +104,7 @@ class AIPanel(QWidget):
         lay.setContentsMargins(8, 8, 8, 8)
         lay.setSpacing(6)
         lay.addLayout(form)
+        lay.addWidget(self.info)
         lay.addWidget(QLabel("Промпт"))
         lay.addWidget(self.prompt)
         lay.addLayout(size_row)
@@ -94,21 +121,72 @@ class AIPanel(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(scroll)
 
-    def _run(self) -> None:
-        name = self.provider.currentText()
-        key = self.api_key.text().strip()
-        try:
-            provider = get_registry().create(name, api_key=key)
-        except KeyError as exc:
-            QMessageBox.warning(self, "AI", str(exc))
+        self.reload_connections()
+
+    # --- подключения ---
+    def reload_connections(self) -> None:
+        """Перечитать сохранённые подключения и выбрать активное."""
+        active = self.store.active()
+        active_name = active.name if active else ""
+        self.provider.blockSignals(True)
+        self.provider.clear()
+        for conn in self.store.all():
+            self.provider.addItem(conn.name, conn.name)
+        self.provider.blockSignals(False)
+        if active_name:
+            idx = self.provider.findData(active_name)
+            if idx >= 0:
+                self.provider.setCurrentIndex(idx)
+        self._on_connection_changed()
+
+    def current_connection(self):
+        name = self.provider.currentData()
+        if not name:
+            return None
+        return self.store.get(str(name))
+
+    def _on_connection_changed(self, *_args) -> None:
+        conn = self.current_connection()
+        if conn is None:
+            self.info.setText("Нет подключений. Нажмите «…», чтобы добавить.")
+            self.model.setText("")
+            self.run.setEnabled(False)
             return
+        self.store.set_active(conn.name)
+        self.model.setText(conn.model)
+        key = conn.masked_key() or "без ключа"
+        self.info.setText(f"{conn.base_url}  ·  {key}")
+        self.run.setEnabled(True)
+
+    def open_connections(self) -> None:
+        dialog = AIConnectionsDialog(self.store, self)
+        dialog.exec()
+        self.reload_connections()
+
+    # --- запуск ---
+    def _run(self) -> None:
+        conn = self.current_connection()
+        if conn is None:
+            QMessageBox.warning(self, "AI", "Сначала добавьте подключение (кнопка «…»)")
+            return
+        problems = conn.validate()
+        if problems:
+            QMessageBox.warning(self, "AI", "\n".join(problems))
+            return
+
+        # Модель из поля имеет приоритет над сохранённой в подключении.
+        override = self.model.text().strip()
+        if override and override != conn.model:
+            conn = type(conn).from_dict({**conn.to_dict(), "model": override})
+
+        provider = ConnectionProvider(conn)
         doc = self.get_doc()
         init = None
         if self.mode.currentText() == "edit" and doc:
             init = doc.flattened()
         req = AIRequest(
             prompt=self.prompt.toPlainText(),
-            model=self.model.text().strip() or "default",
+            model=conn.model or "default",
             size=(self.width.value(), self.height.value()),
             init_image=init,
         )
