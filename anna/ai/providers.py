@@ -148,6 +148,45 @@ def test_connection(conn: AIConnection) -> tuple[bool, str]:
     return False, f"сервер отвечает, но путь вернул HTTP {code} — проверьте адрес: {url}"
 
 
+def _error_message(resp, exc: Exception) -> str:
+    """Понятная ошибка HTTP: статус и причина из тела ответа.
+
+    Разбираются форматы OpenAI {\"error\": {\"message\": …}}, FastAPI
+    {\"detail\": […]}, плоское {\"message\": …} и обычный текст.
+    """
+    status = getattr(resp, "status_code", None) if resp is not None else None
+    detail = ""
+    if resp is not None:
+        try:
+            data = resp.json()
+        except Exception:  # noqa: BLE001
+            data = None
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, dict):
+                detail = str(err.get("message") or err)
+            elif err is not None:
+                detail = str(err)
+            elif "message" in data:
+                detail = str(data["message"])
+            elif "detail" in data:
+                d = data["detail"]
+                if isinstance(d, list):
+                    parts = [
+                        str(i.get("msg") or i) if isinstance(i, dict) else str(i)
+                        for i in d
+                    ]
+                    detail = "; ".join(parts)
+                else:
+                    detail = str(d)
+        if not detail:
+            text = (getattr(resp, "text", "") or "").strip()
+            if text:
+                detail = text[:300]
+    prefix = f"HTTP {status}" if status else type(exc).__name__
+    return f"{prefix}: {detail}" if detail else prefix
+
+
 class ConnectionProvider(AIProvider):
     """Провайдер, полностью описанный подключением пользователя."""
 
@@ -201,6 +240,7 @@ class ConnectionProvider(AIProvider):
         headers = self._headers()
         timeout = self.conn.timeout
 
+        resp = None
         try:
             if self.conn.kind == "stability":
                 # Stability ждёт multipart, а не JSON.
@@ -218,8 +258,30 @@ class ConnectionProvider(AIProvider):
                 )
             resp.raise_for_status()
         except Exception as exc:  # noqa: BLE001
-            log.exception("Ошибка запроса к %s", url)
-            return AIResult(error=f"{type(exc).__name__}: {exc}")
+            # Строгие OpenAI-совместимые реализации иногда отвергают
+            # необязательные поля (size, n): повторяем минимальным запросом.
+            code = getattr(resp, "status_code", None)
+            if self.conn.kind == "openai" and code in (400, 422):
+                minimal = {
+                    "model": self.conn.model or request.model,
+                    "prompt": request.prompt,
+                }
+                log.warning("Повтор минимальным запросом после HTTP %s", code)
+                retry = None
+                try:
+                    retry = requests.post(
+                        url, headers=headers, json=minimal, timeout=timeout
+                    )
+                    retry.raise_for_status()
+                except Exception as exc2:  # noqa: BLE001
+                    log.warning("Повтор минимальным запросом не удался: %s", exc2)
+                    return AIResult(error=_error_message(retry, exc2))
+                resp = retry
+            else:
+                # Сбой запроса — ожидаемая ситуация: причина уже показана
+                # пользователю в статусе, трейсбек в консоли не нужен.
+                log.warning("Ошибка запроса к %s: %s", url, exc)
+                return AIResult(error=_error_message(resp, exc))
 
         # Ответ может быть картинкой напрямую или JSON с base64/ссылкой.
         ctype = resp.headers.get("Content-Type", "")
