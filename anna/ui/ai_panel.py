@@ -27,6 +27,7 @@ from ..ai.base import AIRequest
 from ..ai.connections import ConnectionStore
 from ..ai.providers import ConnectionProvider
 from .ai_connections_dialog import AIConnectionsDialog
+from .ai_worker import run_async
 
 
 class AIPanel(QWidget):
@@ -192,10 +193,16 @@ class AIPanel(QWidget):
         )
         self.status.setText("Генерация...")
         self.run.setEnabled(False)
-        try:
-            result = provider.generate(req)
-        finally:
-            self.run.setEnabled(True)
+        # Запрос уходит в фоновый поток: интерфейс не замерзает даже при
+        # долгом ответе или недоступном сервере.
+        run_async(lambda: provider.generate(req), self._on_gen_done, self)
+
+    def _on_gen_done(self, result) -> None:
+        """Завершение генерации: пришло из фонового потока в GUI-поток."""
+        self.run.setEnabled(True)
+        if isinstance(result, Exception):
+            self.status.setText(f"Ошибка: {result}")
+            return
         if result.ok:
             self.status.setText("Готово")
             self.on_result(result.image)

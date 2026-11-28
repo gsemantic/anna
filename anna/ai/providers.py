@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import re
 from io import BytesIO
 from typing import Optional
 
@@ -94,14 +95,57 @@ def _download(url: str) -> Optional[Image.Image]:
         return None
 
 
+_URL_DUP_SEG = re.compile(r"/([^/]+)/\1(?=/|$)")
+
+
+def _normalize_url(url: str) -> str:
+    """Схлопнуть двойные слэши и повтор сегментов (схема https:// не трогается).
+
+    Ошибки вида https://host/v1//v1/images/generations исправляются в
+    https://host/v1/images/generations.
+    """
+    url = re.sub(r"(?<!:)/{2,}", "/", url.strip())
+    return _URL_DUP_SEG.sub(r"/\1", url)
+
+
 def _join(base: str, path: str) -> str:
     """Склеить базовый адрес и путь, не теряя уже указанный эндпоинт."""
-    base = base.strip().rstrip("/")
+    base = _normalize_url(base).rstrip("/")
     if not path:
         return base
     if base.endswith(path):
         return base
-    return f"{base}/{path.lstrip('/')}"
+    return _normalize_url(f"{base}/{path.lstrip('/')}")
+
+
+def test_connection(conn: AIConnection) -> tuple[bool, str]:
+    """Быстрая проверка доступности сервиса без генерации изображения."""
+    try:
+        import requests
+    except ImportError:
+        return False, "требуется requests"
+    problems = conn.validate()
+    if problems:
+        return False, "; ".join(problems)
+    if conn.kind == "openai":
+        url = _join(conn.base_url, "models")
+    elif conn.kind == "ollama":
+        url = _join(conn.base_url, "api/tags")
+    else:
+        url = _join(conn.base_url, "")
+    headers: dict[str, str] = {}
+    if conn.api_key:
+        headers["Authorization"] = f"Bearer {conn.api_key}"
+    try:
+        resp = requests.get(url, headers=headers, timeout=10)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"нет связи: {type(exc).__name__}: {exc}"
+    code = resp.status_code
+    if code in (401, 403):
+        return False, f"ключ отклонён (HTTP {code}) — проверьте API-ключ"
+    if 200 <= code < 300:
+        return True, f"подключение работает (HTTP {code})"
+    return False, f"сервер отвечает, но путь вернул HTTP {code} — проверьте адрес: {url}"
 
 
 class ConnectionProvider(AIProvider):

@@ -26,6 +26,8 @@ from PySide6.QtWidgets import (
 )
 
 from ..ai.connections import KINDS, AIConnection, ConnectionStore
+from ..ai.providers import test_connection
+from .ai_worker import run_async
 
 
 class ConnectionEditor(QWidget):
@@ -139,6 +141,11 @@ class AIConnectionsDialog(QDialog):
         self.btn_new.clicked.connect(self._new)
         self.btn_delete = QPushButton("Удалить")
         self.btn_delete.clicked.connect(self._delete)
+        self.btn_test = QPushButton("Проверить")
+        self.btn_test.setToolTip("Быстрая проверка адреса и ключа без генерации изображения")
+        self.btn_test.clicked.connect(self._test)
+        self.test_status = QLabel("")
+        self.test_status.setWordWrap(True)
         self.btn_save = QPushButton("Сохранить")
         self.btn_save.setDefault(True)
         self.btn_save.clicked.connect(self._save)
@@ -154,7 +161,9 @@ class AIConnectionsDialog(QDialog):
         right = QVBoxLayout()
         right.addWidget(QLabel("Параметры подключения"))
         right.addWidget(self.editor, 1)
+        right.addWidget(self.test_status)
         right_row = QHBoxLayout()
+        right_row.addWidget(self.btn_test)
         right_row.addStretch(1)
         right_row.addWidget(self.btn_save)
         right.addLayout(right_row)
@@ -206,6 +215,26 @@ class AIConnectionsDialog(QDialog):
     def _new(self) -> None:
         self.list.clearSelection()
         self.editor.set_connection(AIConnection())
+
+    # --- проверка подключения ---
+    def _test(self) -> None:
+        """Быстрый GET-запрос в фоне: диалог остаётся отзывчивым."""
+        conn = self.editor.connection()
+        problems = conn.validate()
+        if problems:
+            QMessageBox.warning(self, "Подключение", "\n".join(problems))
+            return
+        self.btn_test.setEnabled(False)
+        self.test_status.setText("Проверка...")
+        run_async(lambda: test_connection(conn), self._test_done, self)
+
+    def _test_done(self, res) -> None:
+        self.btn_test.setEnabled(True)
+        if isinstance(res, Exception):
+            self.test_status.setText(f"Ошибка проверки: {res}")
+            return
+        ok, msg = res
+        self.test_status.setText(("✔ " if ok else "✖ ") + msg)
 
     # --- действия ---
     def _save(self) -> None:
