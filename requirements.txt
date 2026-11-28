@@ -1,0 +1,6 @@
+# Зависимости проекта Anna Image Editor (Python + Qt6)
+# Устанавливаются в папку проекта: pip install -r requirements.txt
+PySide6>=6.6,<6.9
+Pillow>=10.0
+numpy>=1.24
+requests>=2.31

@@ -1,0 +1,27 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Секреты и локальное окружение
+.env
+.env.*
+*.key
+*.pem
+
+# Редакторы / ОС
+.idea/
+.vscode/
+.DS_Store
+*.log
+
+# Сборка
+build/
+dist/
