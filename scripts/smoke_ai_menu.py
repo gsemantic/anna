@@ -1,4 +1,4 @@
-"""Smoke-проверка: пункт меню AI открывает диалог подключений."""
+"""Smoke-проверка: меню AI удалено, диалог подключений открывается из панели."""
 
 import os
 import sys
@@ -25,19 +25,14 @@ def main() -> int:
 
     results = []
 
-    # 1. меню AI есть и содержит пункт подключений
+    # 1. меню AI отсутствует
     from PySide6.QtWidgets import QMenu
 
     menus = [m.title() for m in win.menuBar().findChildren(QMenu)]
-    ai_menu_ok = any("AI" in t for t in menus)
-    results.append(("меню AI есть", ai_menu_ok, menus))
+    ai_menu_ok = not any("AI" in t for t in menus)
+    results.append(("меню AI отсутствует", ai_menu_ok, menus))
 
-    ai_menu = next((m for m in win.menuBar().findChildren(QMenu) if "AI" in m.title()), None)
-    items = [a.text() for a in ai_menu.actions()] if ai_menu else []
-    item_ok = any("Подключения" in t for t in items)
-    results.append(("пункт «Подключения»", item_ok, items))
-
-    # 2. вызов обработчика открывает диалог (подменяем exec, чтобы не блокироваться)
+    # 2. диалог подключений открывается через панель (подменяем exec)
     from anna.ui import ai_connections_dialog as dlg_mod
 
     opened = {"count": 0}
@@ -49,11 +44,11 @@ def main() -> int:
 
     dlg_mod.AIConnectionsDialog.exec = fake_exec
     try:
-        win._open_ai_connections()
+        win.ai.open_connections()
         app.processEvents()
     finally:
         dlg_mod.AIConnectionsDialog.exec = orig_exec
-    results.append(("диалог открывается", opened["count"] == 1, opened["count"]))
+    results.append(("диалог открывается из панели", opened["count"] == 1, opened["count"]))
 
     # 3. после закрытия диалога список подключений перечитан
     from anna.ai.connections import AIConnection, ConnectionStore

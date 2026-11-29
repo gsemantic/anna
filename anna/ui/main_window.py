@@ -5,16 +5,23 @@ from __future__ import annotations
 import logging
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QPainter
+from PySide6.QtGui import QAction, QColor, QKeySequence, QPainter
 from PySide6.QtWidgets import (
+    QCheckBox,
     QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QInputDialog,
+    QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
+    QVBoxLayout,
     QWidget,
 )
 
+from ..ai.providers import fetch_image
+from ..utils.yadisk import is_yadisk_url, resolve_yadisk_url
 from ..core.events import bus
 from ..core.plugins import PluginContext, plugin_registry
 from ..core.profiles import get_profile_manager
@@ -28,6 +35,7 @@ from ..images.io import (
     save_image,
 )
 from .ai_panel import AIPanel
+from .ai_worker import run_async
 from .canvas import Canvas
 from .dock_manager import DockManager
 from .layers_panel import LayersPanel
@@ -217,7 +225,8 @@ class MainWindow(QMainWindow):
         mb = self.menuBar()
 
         file_menu = mb.addMenu("&Файл")
-        file_menu.addAction("&Открыть...", self.open_file, "Ctrl+O")
+        file_menu.addAction("&Открыть...", self.open_file, QKeySequence.Open)
+        file_menu.addAction("Открыть по URL...", self.open_url_dialog)
         file_menu.addAction("&Сохранить", self.save_file, "Ctrl+S")
         file_menu.addAction("Сохранить как...", self.save_file_as, "Ctrl+Shift+S")
         file_menu.addAction("Параметры сохранения...", self.save_options_dialog)
@@ -301,9 +310,6 @@ class MainWindow(QMainWindow):
             self._tool_actions[tool] = act
         self.canvas.toolChanged.connect(self._sync_tool_actions)
 
-        ai_menu = mb.addMenu("&AI")
-        ai_menu.addAction("Подключения...", self._open_ai_connections)
-
     def _sync_tool_actions(self, tool: str) -> None:
         """Отметить в меню тот инструмент, который активен сейчас."""
         for key, act in getattr(self, "_tool_actions", {}).items():
@@ -337,9 +343,18 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Шаг сетки: {size} px", 2000)
 
     # --- AI ---
-    def _open_ai_connections(self) -> None:
-        """Открыть диалог подключений и обновить список в панели AI."""
-        self.ai.open_connections()
+    def _on_ai_result(self, image) -> None:
+        if image is None:
+            return
+        if self.doc is None:
+            self.doc = ImageDocument.from_image(image)
+        else:
+            from ..images.document import Layer
+
+            self.doc.add_layer(Layer("AI", image.convert("RGBA")))
+        self.canvas.document = self.doc
+        self.canvas.refresh()
+        self.layers.refresh()
 
     @staticmethod
     def _dock_title(win, key: str) -> str:
@@ -379,11 +394,94 @@ class MainWindow(QMainWindow):
             return
         self.doc = ImageDocument.from_image(img, path)
         self.canvas.document = self.doc
+    def open_url_dialog(self) -> None:
+        """Открыть изображение по ссылке.
+
+        Если отмечен чекбокс «Яндекс.Диск», публичная ссылка вида
+        https://disk.yandex.ru/i/... преобразуется в прямую ссылку
+        на скачивание через API Яндекс.Диска.
+        """
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Открыть по URL")
+        lay = QVBoxLayout(dialog)
+
+        label = QLabel("Адрес изображения:")
+        edit = QLineEdit()
+        edit.setPlaceholderText("https://...")
+
+        cb = QCheckBox("Яндекс.Диск")
+        cb.setToolTip(
+            "Публичная ссылка вида https://disk.yandex.ru/i/... будет "
+            "автоматически преобразована в прямую ссылку на скачивание"
+        )
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.Ok | QDialogButtonBox.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+
+        lay.addWidget(label)
+        lay.addWidget(edit)
+        lay.addWidget(cb)
+        lay.addWidget(buttons)
+
+        if not dialog.exec():
+            return
+
+        url = edit.text().strip()
+        if not url:
+            return
+        if not url.lower().startswith(("http://", "https://")):
+            QMessageBox.warning(
+                self, "Открыть по URL", "Адрес должен начинаться с http:// или https://"
+            )
+            return
+
+        if cb.isChecked() and is_yadisk_url(url):
+            self.statusBar().showMessage(f"Разрешаю ссылку Яндекс.Диска: {url}...")
+            run_async(
+                lambda u=url: (u, *resolve_yadisk_url(u)),
+                self._on_yadisk_resolved,
+                self,
+            )
+        else:
+            self.statusBar().showMessage(f"Загрузка {url}...")
+            run_async(lambda u=url: (u, *fetch_image(u)), self._on_url_loaded, self)
+
+    def _on_yadisk_resolved(self, result) -> None:
+        """Ссылка Яндекс.Диска разрешена — теперь скачиваем картинку."""
+        url, direct, err = result
+        if not direct:
+            self.statusBar().showMessage("Не удалось разрешить ссылку Яндекс.Диска", 5000)
+            QMessageBox.warning(self, "Яндекс.Диск", err)
+            return
+        self.statusBar().showMessage(f"Загрузка {direct[:60]}...")
+        run_async(
+            lambda u=url, d=direct: (u, *fetch_image(d)),
+            self._on_url_loaded,
+            self,
+        )
+
+    def _on_url_loaded(self, result) -> None:
+        """Изображение по URL загружено: документ запоминает source_url."""
+        url, img, err = result
+        if img is None:
+            self.statusBar().showMessage("Не удалось открыть по URL", 5000)
+            QMessageBox.warning(self, "Открыть по URL", err)
+            return
+        self.doc = ImageDocument.from_image(img, None)
+        self.doc.source_url = url
+        self.canvas.document = self.doc
         self.canvas._fit_to_view()
         self.layers.refresh()
-        self._save_format = detect_format(path)
+        ext = url.lower().rsplit(".", 1)[-1]
+        known = ("png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif")
+        self._save_format = ext.upper() if ext in known else "PNG"
         self._save_options = {}
-        bus.emit("document.opened", path=path)
+        bus.emit("document.opened", path=url)
+        self.statusBar().showMessage(f"Открыто по URL: {url}", 3000)
+
     def save_file(self) -> None:
         """Сохранить в текущий файл; для нового файла — как «Сохранить как»."""
         if not self.doc:
@@ -428,20 +526,6 @@ class MainWindow(QMainWindow):
             self._save_options = dlg.values()
             self._save_format = fmt
             self.statusBar().showMessage(f"Параметры {fmt} обновлены", 3000)
-
-    # --- AI ---
-    def _on_ai_result(self, image) -> None:
-        if image is None:
-            return
-        if self.doc is None:
-            self.doc = ImageDocument.from_image(image)
-        else:
-            from ..images.document import Layer
-
-            self.doc.add_layer(Layer("AI", image.convert("RGBA")))
-        self.canvas.document = self.doc
-        self.canvas.refresh()
-        self.layers.refresh()
 
     # --- профили / раскладка ---
     def _save_layout(self) -> None:

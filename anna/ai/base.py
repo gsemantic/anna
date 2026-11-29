@@ -18,8 +18,11 @@ class AIRequest:
     prompt: str
     model: str = "default"
     size: tuple[int, int] = (1024, 1024)
+    #: количество вариантов (1-4)
+    n: int = 1
     #: опциональное исходное изображение для редактирования
     init_image: Optional[Image.Image] = None
+    init_image_url: str = ""
     extra: dict = field(default_factory=dict)
 
 
@@ -28,12 +31,13 @@ class AIResult:
     """Результат генерации."""
 
     image: Optional[Image.Image] = None
+    images: list[Image.Image] = field(default_factory=list)
     raw: bytes = b""
     error: Optional[str] = None
 
     @property
     def ok(self) -> bool:
-        return self.error is None and self.image is not None
+        return self.error is None and (self.image is not None or len(self.images) > 0)
 
 
 class AIProvider:

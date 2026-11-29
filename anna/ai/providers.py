@@ -38,61 +38,144 @@ def _image_from_b64(text: str) -> Optional[Image.Image]:
         return None
 
 
-def _find_image_in_json(data) -> Optional[Image.Image]:
-    """Найти изображение в произвольном JSON-ответе.
+def _find_image_in_json(
+    data, api_key: str = "", errors: Optional[list] = None
+) -> Optional[Image.Image]:
+    """Найти одно изображение в произвольном JSON-ответе."""
+    images, errs = _collect_images_from_json(data, api_key)
+    if errors is not None:
+        errors.extend(errs)
+    return images[0] if images else None
+
+
+def _collect_images_from_json(
+    data, api_key: str = "", errors: Optional[list] = None
+) -> tuple[list[Image.Image], list[str]]:
+    """Собрать все изображения из JSON-ответа.
 
     Поддерживаются ходы, которые встречаются у разных сервисов:
-    data[0].b64_json, data[0].url, images[0], image, output[0].
+    data[N].b64_json, data[N].url, images[N], image, output[N].
+    Возвращает (список изображений, список ошибок).
     """
-    if isinstance(data, dict):
-        # OpenAI-совместимый ответ
-        items = data.get("data")
-        if isinstance(items, list) and items:
-            first = items[0]
-            if isinstance(first, dict):
-                if isinstance(first.get("b64_json"), str):
-                    img = _image_from_b64(first["b64_json"])
+    found: list[Image.Image] = []
+    errs: list[str] = []
+    if errors is None:
+        errors = errs
+
+    if not isinstance(data, dict):
+        return found, errs
+
+    # OpenAI-совместимый ответ: data = [{b64_json, url}, ...]
+    items = data.get("data")
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict):
+                if isinstance(item.get("b64_json"), str):
+                    img = _image_from_b64(item["b64_json"])
                     if img is not None:
-                        return img
-                if isinstance(first.get("url"), str):
-                    return _download(first["url"])
-        for key in ("image", "b64_json", "image_base64"):
-            val = data.get(key)
-            if isinstance(val, str):
-                img = _image_from_b64(val)
-                if img is not None:
-                    return img
-        for key in ("images", "output", "artifacts"):
-            val = data.get(key)
-            if isinstance(val, list) and val:
-                first = val[0]
-                if isinstance(first, str):
-                    img = _image_from_b64(first)
+                        found.append(img)
+                        continue
+                if isinstance(item.get("url"), str):
+                    img, err = fetch_image(item["url"], api_key)
                     if img is not None:
-                        return img
-                if isinstance(first, dict):
+                        found.append(img)
+                    else:
+                        errors.append(err)
+
+    # Поля с одним изображением
+    for key in ("image", "b64_json", "image_base64"):
+        val = data.get(key)
+        if isinstance(val, str):
+            img = _image_from_b64(val)
+            if img is not None:
+                found.append(img)
+
+    # Поля-массивы: images, output, artifacts
+    for key in ("images", "output", "artifacts"):
+        val = data.get(key)
+        if isinstance(val, list):
+            for entry in val:
+                if isinstance(entry, str):
+                    img = _image_from_b64(entry)
+                    if img is not None:
+                        found.append(img)
+                elif isinstance(entry, dict):
                     for sub in ("b64_json", "base64", "image", "url"):
-                        if isinstance(first.get(sub), str):
+                        if isinstance(entry.get(sub), str):
                             if sub == "url":
-                                return _download(first[sub])
-                            img = _image_from_b64(first[sub])
-                            if img is not None:
-                                return img
-    return None
+                                img, err = fetch_image(entry[sub], api_key)
+                                if img is not None:
+                                    found.append(img)
+                                else:
+                                    errors.append(err)
+                            else:
+                                img = _image_from_b64(entry[sub])
+                                if img is not None:
+                                    found.append(img)
+
+    return found, errs
 
 
-def _download(url: str) -> Optional[Image.Image]:
+_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36 Anna/1.0"
+)
+
+
+def _b64_png(image: Image.Image, with_prefix: bool = False) -> str:
+    """Картинка -> base64 PNG (с префиксом data: — для JSON-полей)."""
+    buf = BytesIO()
+    image.save(buf, "PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode()
+    return f"data:image/png;base64,{b64}" if with_prefix else b64
+
+
+def fetch_image(url: str, api_key: str = "", timeout: int = 60):
+    """Скачать картинку по ссылке. Возвращает (изображение, ошибка).
+
+    User-Agent браузерного вида. Bearer-ключ добавляется только если
+    запрос без него вернул 401/403: провайдеры часто отдают картинки
+    по подписанным URL, которые не терпят лишних заголовков.
+    """
     try:
         import requests
     except ImportError:
-        return None
-    try:
-        resp = requests.get(url, timeout=120)
-        resp.raise_for_status()
-        return _image_from_bytes(resp.content)
-    except Exception:  # noqa: BLE001
-        log.exception("Не удалось скачать изображение по ссылке")
-        return None
+        return None, "требуется requests"
+
+    def _try(headers: dict) -> tuple:
+        try:
+            resp = requests.get(url, headers=headers, timeout=timeout)
+            resp.raise_for_status()
+            img = _image_from_bytes(resp.content)
+            if img is None:
+                return None, f"{url} (ответ не изображение)"
+            return img, ""
+        except Exception as exc:  # noqa: BLE001
+            return exc
+
+    base_headers = {"User-Agent": _USER_AGENT}
+    result = _try(base_headers)
+    if isinstance(result, tuple):
+        return result  # успех или не-401/403 ошибка
+
+    exc = result
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status in (401, 403) and api_key:
+        log.warning("Повтор с Bearer-ключом после HTTP %s", status)
+        result = _try({**base_headers, "Authorization": f"Bearer {api_key}"})
+        if isinstance(result, tuple):
+            return result
+        exc = result  # и вторая попытка не удалась — показываем её ошибку
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+
+    note = f"HTTP {status}" if status else type(exc).__name__
+    if status in (401, 403):
+        note += " — ссылка закрыта провайдером, нужен доступ или ключ"
+    return None, f"{url} ({note})"
+
+
+# Совместимое имя (использовалось раньше)
+_download = fetch_image
 
 
 _URL_DUP_SEG = re.compile(r"/([^/]+)/\1(?=/|$)")
@@ -219,12 +302,28 @@ class ConnectionProvider(AIProvider):
     def _payload(self, request: AIRequest) -> dict:
         model = self.conn.model or request.model
         if self.conn.kind == "ollama":
-            return {"model": model, "prompt": request.prompt, "stream": False}
-        payload: dict = {"model": model, "prompt": request.prompt, "n": 1}
+            payload = {"model": model, "prompt": request.prompt, "stream": False}
+            if request.init_image:
+                payload["images"] = [_b64_png(request.init_image)]
+            payload.update(
+                {k: v for k, v in self.conn.extra.items() if k != "edit_image_param"}
+            )
+            return payload
+        payload: dict = {"model": model, "prompt": request.prompt, "n": request.n}
         if self.conn.kind == "openai":
             payload["size"] = f"{request.size[0]}x{request.size[1]}"
-        payload.update(self.conn.extra)
+        if request.init_image_url:
+            payload[self._edit_param()] = request.init_image_url
+        elif request.init_image:
+            payload[self._edit_param()] = _b64_png(request.init_image, True)
+        payload.update(
+            {k: v for k, v in self.conn.extra.items() if k != "edit_image_param"}
+        )
         return payload
+
+    def _edit_param(self) -> str:
+        """Имя поля с исходным изображением (переопределяется в extra)."""
+        return str(self.conn.extra.get("edit_image_param") or "image")
 
     def generate(self, request: AIRequest) -> AIResult:
         try:
@@ -249,8 +348,15 @@ class ConnectionProvider(AIProvider):
                     "output_format": "png",
                     "model": self.conn.model,
                 }
+                files: dict = {"none": ""}
+                if request.init_image_url:
+                    data["image"] = request.init_image_url
+                elif request.init_image:
+                    buf = BytesIO()
+                    request.init_image.save(buf, "PNG")
+                    files["image"] = ("image.png", buf.getvalue(), "image/png")
                 resp = requests.post(
-                    url, headers=headers, files={"none": ""}, data=data, timeout=timeout
+                    url, headers=headers, files=files, data=data, timeout=timeout
                 )
             else:
                 resp = requests.post(
@@ -266,6 +372,10 @@ class ConnectionProvider(AIProvider):
                     "model": self.conn.model or request.model,
                     "prompt": request.prompt,
                 }
+                if request.init_image_url:
+                    minimal[self._edit_param()] = request.init_image_url
+                elif request.init_image:
+                    minimal[self._edit_param()] = _b64_png(request.init_image, True)
                 log.warning("Повтор минимальным запросом после HTTP %s", code)
                 retry = None
                 try:
@@ -299,13 +409,21 @@ class ConnectionProvider(AIProvider):
                 return AIResult(image=img, raw=resp.content)
             return AIResult(error="не удалось разобрать ответ провайдера")
 
-        img = _find_image_in_json(data)
-        if img is None:
+        errors: list[str] = []
+        images, _ = _collect_images_from_json(data, self.conn.api_key, errors)
+        if not images:
             message = ""
             if isinstance(data, dict):
-                message = str(data.get("error") or data.get("message") or "")
-            return AIResult(error=message or "в ответе нет изображения")
-        return AIResult(image=img)
+                err = data.get("error")
+                if isinstance(err, dict):
+                    message = str(err.get("message") or "")
+                elif err is not None:
+                    message = str(err)
+                if not message:
+                    message = str(data.get("message") or "")
+            reason = message or "; ".join(errors)
+            return AIResult(error=reason or "в ответе нет изображения")
+        return AIResult(image=images[0], images=images)
 
 
 class OpenAIProvider(ConnectionProvider):
