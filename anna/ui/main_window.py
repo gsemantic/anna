@@ -26,7 +26,11 @@ from ..core.events import bus
 from ..core.plugins import PluginContext, plugin_registry
 from ..core.profiles import get_profile_manager
 from ..core.settings import get_settings
+from pathlib import Path
+
 from ..images.document import ImageDocument
+from .image_window import ImageWindow
+from .new_document_dialog import NewDocumentDialog
 from ..images.io import (
     SUPPORTED_FORMATS,
     detect_format,
@@ -105,6 +109,8 @@ class MainWindow(QMainWindow):
         self.theme = get_theme(self.settings.get("theme", "light"))
         self._save_format: str | None = None
         self._save_options: dict = {}
+        self._image_windows: list[ImageWindow] = []
+        self._doc_windows: list[tuple] = []
 
         self.workspace = _Workspace(self)
         self.setCentralWidget(self.workspace)
@@ -113,7 +119,7 @@ class MainWindow(QMainWindow):
 
         self.canvas = Canvas(self.doc)
         self.tools = ToolsPanel(self.canvas)
-        self.layers = LayersPanel(lambda: self.doc)
+        self.layers = LayersPanel(lambda: self.doc, self._on_layers_changed)
         self.ai = AIPanel(lambda: self.doc, self._on_ai_result)
 
         self._build_docks()
@@ -219,13 +225,18 @@ class MainWindow(QMainWindow):
             act.blockSignals(False)
         self._apply_theme()
         self.workspace.update()
+        # Отдельные окна документов используют то же оформление.
+        for win in getattr(self, "_image_windows", []):
+            win.apply_theme(self.theme)
 
     # --- меню ---
     def _build_menu(self) -> None:
         mb = self.menuBar()
 
         file_menu = mb.addMenu("&Файл")
+        file_menu.addAction("&Новый документ...", self.new_document, "Ctrl+N")
         file_menu.addAction("&Открыть...", self.open_file, QKeySequence.Open)
+        file_menu.addAction("Открыть в новом окне...", self.open_file_in_new_window, "Ctrl+Shift+O")
         file_menu.addAction("Открыть по URL...", self.open_url_dialog)
         file_menu.addAction("&Сохранить", self.save_file, "Ctrl+S")
         file_menu.addAction("Сохранить как...", self.save_file_as, "Ctrl+Shift+S")
@@ -234,16 +245,9 @@ class MainWindow(QMainWindow):
         file_menu.addAction("Выход", self.close, "Ctrl+Q")
 
         view_menu = mb.addMenu("&Вид")
+        self._view_menu = view_menu
         for key, win in self.docks.windows.items():
-            act = QAction(self._dock_title(win, key), self, checkable=True)
-            act.setChecked(win.isVisible())
-
-            def _toggle(checked, w=win):
-                w.set_user_visible(checked)
-
-            act.toggled.connect(_toggle)
-            view_menu.addAction(act)
-            win._menu_action = act  # type: ignore[attr-defined]
+            self._add_view_action(view_menu, key, win)
         view_menu.addSeparator()
         view_menu.addAction("Разложить по сетке", self.docks.arrange_grid)
         view_menu.addAction("Сохранить состояние", self._save_layout)
@@ -284,6 +288,21 @@ class MainWindow(QMainWindow):
             act.toggled.connect(_set_theme)
             theme_menu.addAction(act)
             self._theme_actions[name] = act
+
+        layers_menu = mb.addMenu("С&лои")
+        layers_menu.addAction("Новый слой", self.layers.add_layer, "Ctrl+Shift+N")
+        layers_menu.addAction("Дублировать слой", self.layers.duplicate_layer, "Ctrl+J")
+        layers_menu.addAction("Копировать слой", self.layers.copy_layer, "Ctrl+C")
+        layers_menu.addAction("Вставить на слой", self.layers.paste_layer, "Ctrl+V")
+        layers_menu.addSeparator()
+        layers_menu.addAction("Переместить выше", lambda: self.layers.move_layer(1), "Ctrl+]")
+        layers_menu.addAction("Переместить ниже", lambda: self.layers.move_layer(-1), "Ctrl+[")
+        layers_menu.addSeparator()
+        layers_menu.addAction("Показать/скрыть слой", self.layers.toggle_visible, "Ctrl+,")
+        layers_menu.addAction("Слить видимые", self.layers.merge_visible, "Ctrl+Shift+E")
+        layers_menu.addAction("Слить все", self.layers.merge_all, "Ctrl+Shift+M")
+        layers_menu.addSeparator()
+        layers_menu.addAction("Удалить слой", self.layers.remove_layer)
 
         prof_menu = mb.addMenu("Про&фили")
         prof_menu.addAction("Сохранить профиль...", self._save_profile)
@@ -342,6 +361,12 @@ class MainWindow(QMainWindow):
         self.workspace.update()
         self.statusBar().showMessage(f"Шаг сетки: {size} px", 2000)
 
+    # --- слои ---
+    def _on_layers_changed(self) -> None:
+        """После правки слоёв перерисовать холст."""
+        if self.canvas is not None:
+            self.canvas.refresh()
+
     # --- AI ---
     def _on_ai_result(self, image) -> None:
         if image is None:
@@ -359,6 +384,21 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _dock_title(win, key: str) -> str:
         return win.property("title") or key
+
+    def _add_view_action(self, menu, key: str, win) -> None:
+        """Пункт меню «Вид» для дочернего окна (в т.ч. созданного позже)."""
+        act = QAction(self._dock_title(win, key), self, checkable=True)
+        act.setChecked(win.isVisible())
+
+        def _toggle(checked, w=win):
+            w.set_user_visible(checked)
+
+        act.toggled.connect(_toggle)
+        menu.addAction(act)
+        win._menu_action = act  # type: ignore[attr-defined]
+        win.visibilityChanged.connect(
+            lambda checked, a=act: self._sync_menu_action(a, checked)
+        )
 
     def _load_plugins(self) -> None:
         ctx = PluginContext(self)
@@ -381,7 +421,42 @@ class MainWindow(QMainWindow):
         menu.addAction(action)
 
     # --- файлы ---
+    def new_document(self) -> None:
+        """Создать новый документ в отдельном окне (не прячется под главным)."""
+        dlg = NewDocumentDialog(self)
+        if dlg.exec() != NewDocumentDialog.Accepted:
+            return
+        doc = dlg.create_document()
+        win = ImageWindow(doc, self.theme, parent=self)
+        win.setWindowTitle("Anna — новый документ")
+        # Держим ссылку: без родителя окно иначе может быть удалено сборщиком.
+        self._image_windows.append(win)
+        win.destroyed.connect(
+            lambda *_, w=win: self._image_windows.remove(w)
+            if w in self._image_windows
+            else None
+        )
+        win.show()
+
+    def _open_canvas_window(self, doc: ImageDocument, title: str) -> None:
+        """Открыть документ отдельным окном-холстом (как окно «Холст»)."""
+        canvas = Canvas(doc)
+        key = f"doc_{len(self._doc_windows) + 1}"
+        win = self.docks.add(key, title, canvas)
+        # Каскадом, чтобы новое окно не накрывало предыдущее целиком.
+        base = self.canvas.parentWidget().geometry()
+        offset = 30 * (len(self._doc_windows) + 1)
+        win.setGeometry(QRect(base.x() + offset, base.y() + offset, 640, 480))
+        win.set_user_visible(True)
+        win.raise_()
+        self._doc_windows.append((win, canvas, doc))
+        menu = getattr(self, "_view_menu", None)
+        if menu is not None:
+            self._add_view_action(menu, key, win)
+        canvas._fit_to_view()
+
     def open_file(self) -> None:
+        """Открыть файл: если документ уже открыт — добавить его новым слоем."""
         path, _ = QFileDialog.getOpenFileName(
             self, "Открыть", "", file_dialog_filter()
         )
@@ -392,8 +467,74 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "Ошибка", str(exc))
             return
+        if self.doc is None:
+            self._load_as_new_doc(img, path)
+        else:
+            from ..images.document import Layer
+
+            self.doc.add_layer(Layer(Path(path).stem, img.convert("RGBA")))
+            self.canvas.document = self.doc
+            self.canvas.refresh()
+            self.layers.refresh()
+
+    def open_file_in_new_window(self) -> None:
+        """Открыть файл в отдельном окне ImageWindow."""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Открыть в новом окне", "", file_dialog_filter()
+        )
+        if not path:
+            return
+        try:
+            img = load_image(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Ошибка", str(exc))
+            return
+        from ..images.document import ImageDocument
+        doc = ImageDocument.from_image(img, path)
+        win = ImageWindow(doc, self.theme, parent=self)
+        name = path.rsplit("/", 1)[-1]
+        win.setWindowTitle(f"Anna — {name}")
+        # Держим ссылку: без родителя окно иначе может быть удалено сборщиком.
+        self._image_windows.append(win)
+        win.destroyed.connect(
+            lambda *_, w=win: self._image_windows.remove(w)
+            if w in self._image_windows
+            else None
+        )
+        win.show()
+
+    def open_file_as_layer(self) -> None:
+        """Добавить изображение как новый слой в текущий документ."""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Добавить как слой", "", file_dialog_filter()
+        )
+        if not path:
+            return
+        try:
+            img = load_image(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Ошибка", str(exc))
+            return
+        if self.doc is None:
+            self._load_as_new_doc(img, path)
+        else:
+            from ..images.document import Layer
+            name = Path(path).stem
+            rgba = img.convert("RGBA")
+            self.doc.add_layer(Layer(name, rgba))
+            self.canvas.document = self.doc
+            self.canvas._fit_to_view()
+            self.layers.refresh()
+
+    def _load_as_new_doc(self, img, path: str | None) -> None:
+        """Создать новый документ из изображения."""
         self.doc = ImageDocument.from_image(img, path)
         self.canvas.document = self.doc
+        self.canvas._fit_to_view()
+        self.layers.refresh()
+        name = path.rsplit("/", 1)[-1] if path else "новый документ"
+        self.setWindowTitle(f"Anna — {name}")
+
     def open_url_dialog(self) -> None:
         """Открыть изображение по ссылке.
 
@@ -464,14 +605,20 @@ class MainWindow(QMainWindow):
         )
 
     def _on_url_loaded(self, result) -> None:
-        """Изображение по URL загружено: документ запоминает source_url."""
+        """Изображение по URL загружено: добавляется как новый слой."""
         url, img, err = result
         if img is None:
             self.statusBar().showMessage("Не удалось открыть по URL", 5000)
             QMessageBox.warning(self, "Открыть по URL", err)
             return
-        self.doc = ImageDocument.from_image(img, None)
-        self.doc.source_url = url
+        rgba = img.convert("RGBA")
+        if self.doc is None:
+            self.doc = ImageDocument.from_image(img, None)
+            self.doc.source_url = url
+        else:
+            from ..images.document import Layer
+            name = url.rsplit("/", 1)[-1].rsplit("?", 1)[0] or "URL"
+            self.doc.add_layer(Layer(name, rgba))
         self.canvas.document = self.doc
         self.canvas._fit_to_view()
         self.layers.refresh()
