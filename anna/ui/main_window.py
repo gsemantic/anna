@@ -427,7 +427,8 @@ class MainWindow(QMainWindow):
         if dlg.exec() != NewDocumentDialog.Accepted:
             return
         doc = dlg.create_document()
-        win = ImageWindow(doc, self.theme, parent=self)
+        # Без parent: окно не прячется под главным при потере фокуса.
+        win = ImageWindow(doc, self.theme)
         win.setWindowTitle("Anna — новый документ")
         # Держим ссылку: без родителя окно иначе может быть удалено сборщиком.
         self._image_windows.append(win)
@@ -437,6 +438,7 @@ class MainWindow(QMainWindow):
             else None
         )
         win.show()
+        win.activateWindow()
 
     def _open_canvas_window(self, doc: ImageDocument, title: str) -> None:
         """Открыть документ отдельным окном-холстом (как окно «Холст»)."""
@@ -475,8 +477,6 @@ class MainWindow(QMainWindow):
             self.doc.add_layer(Layer(Path(path).stem, img.convert("RGBA")))
             self.canvas.document = self.doc
             self.canvas.refresh()
-            self.layers.refresh()
-
     def open_file_in_new_window(self) -> None:
         """Открыть файл в отдельном окне ImageWindow."""
         path, _ = QFileDialog.getOpenFileName(
@@ -491,6 +491,19 @@ class MainWindow(QMainWindow):
             return
         from ..images.document import ImageDocument
         doc = ImageDocument.from_image(img, path)
+        # Без parent: окно не прячется под главным при потере фокуса.
+        win = ImageWindow(doc, self.theme)
+        name = path.rsplit("/", 1)[-1]
+        win.setWindowTitle(f"Anna — {name}")
+        # Держим ссылку: без родителя окно иначе может быть удалено сборщиком.
+        self._image_windows.append(win)
+        win.destroyed.connect(
+            lambda *_, w=win: self._image_windows.remove(w)
+            if w in self._image_windows
+            else None
+        )
+        win.show()
+        win.activateWindow()
         win = ImageWindow(doc, self.theme, parent=self)
         name = path.rsplit("/", 1)[-1]
         win.setWindowTitle(f"Anna — {name}")
