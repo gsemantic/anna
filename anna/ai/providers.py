@@ -39,17 +39,17 @@ def _image_from_b64(text: str) -> Optional[Image.Image]:
 
 
 def _find_image_in_json(
-    data, api_key: str = "", errors: Optional[list] = None
+    data, api_key: str = "", errors: Optional[list] = None, session=None
 ) -> Optional[Image.Image]:
     """Найти одно изображение в произвольном JSON-ответе."""
-    images, errs = _collect_images_from_json(data, api_key)
+    images, errs = _collect_images_from_json(data, api_key, session=session)
     if errors is not None:
         errors.extend(errs)
     return images[0] if images else None
 
 
 def _collect_images_from_json(
-    data, api_key: str = "", errors: Optional[list] = None
+    data, api_key: str = "", errors: Optional[list] = None, session=None
 ) -> tuple[list[Image.Image], list[str]]:
     """Собрать все изображения из JSON-ответа.
 
@@ -76,7 +76,7 @@ def _collect_images_from_json(
                         found.append(img)
                         continue
                 if isinstance(item.get("url"), str):
-                    img, err = fetch_image(item["url"], api_key)
+                    img, err = fetch_image(item["url"], api_key, session=session)
                     if img is not None:
                         found.append(img)
                     else:
@@ -103,7 +103,7 @@ def _collect_images_from_json(
                     for sub in ("b64_json", "base64", "image", "url"):
                         if isinstance(entry.get(sub), str):
                             if sub == "url":
-                                img, err = fetch_image(entry[sub], api_key)
+                                img, err = fetch_image(entry[sub], api_key, session=session)
                                 if img is not None:
                                     found.append(img)
                                 else:
@@ -130,21 +130,25 @@ def _b64_png(image: Image.Image, with_prefix: bool = False) -> str:
     return f"data:image/png;base64,{b64}" if with_prefix else b64
 
 
-def fetch_image(url: str, api_key: str = "", timeout: int = 60):
+def fetch_image(url: str, api_key: str = "", timeout: int = 60, session=None):
     """Скачать картинку по ссылке. Возвращает (изображение, ошибка).
 
-    User-Agent браузерного вида. Bearer-ключ добавляется только если
-    запрос без него вернул 401/403: провайдеры часто отдают картинки
-    по подписанным URL, которые не терпят лишних заголовков.
+    Ссылки на CDN провайдера закрываются по-разному: одним нужен Bearer,
+    другим — ключ в x-api-key, третьим — cookie, которую сервис поставил
+    при генерации, четвёртые отбрасывают запрос с «лишними» заголовками.
+    Поэтому перебираем стратегии, а в текст ошибки кладём тело ответа:
+    по нему видно, чего именно не хватает.
     """
     try:
         import requests
     except ImportError:
         return None, "требуется requests"
 
-    def _try(headers: dict) -> tuple:
+    getter = session.get if session is not None else requests.get
+
+    def _try(candidate: str, headers: dict) -> tuple:
         try:
-            resp = requests.get(url, headers=headers, timeout=timeout)
+            resp = getter(candidate, headers=headers, timeout=timeout)
             resp.raise_for_status()
             img = _image_from_bytes(resp.content)
             if img is None:
@@ -153,24 +157,58 @@ def fetch_image(url: str, api_key: str = "", timeout: int = 60):
         except Exception as exc:  # noqa: BLE001
             return exc
 
-    base_headers = {"User-Agent": _USER_AGENT}
-    result = _try(base_headers)
-    if isinstance(result, tuple):
-        return result  # успех или не-401/403 ошибка
+    base_headers = {"User-Agent": _USER_AGENT, "Accept": "image/*,*/*"}
+    # Некоторые CDN пускают только при Referer с хоста сервиса.
+    try:
+        from urllib.parse import urlsplit
 
-    exc = result
-    status = getattr(getattr(exc, "response", None), "status_code", None)
-    if status in (401, 403) and api_key:
-        log.warning("Повтор с Bearer-ключом после HTTP %s", status)
-        result = _try({**base_headers, "Authorization": f"Bearer {api_key}"})
-        if isinstance(result, tuple):
-            return result
-        exc = result  # и вторая попытка не удалась — показываем её ошибку
-        status = getattr(getattr(exc, "response", None), "status_code", None)
+        origin = "{0.scheme}://{0.netloc}".format(urlsplit(url))
+    except Exception:  # noqa: BLE001
+        origin = ""
+    referer = {**base_headers, "Referer": origin} if origin else base_headers
+    attempts: list[dict] = [base_headers, referer]
+    if api_key:
+        attempts.append({**base_headers, "Authorization": f"Bearer {api_key}"})
+        attempts.append({**referer, "Authorization": f"Bearer {api_key}"})
+        attempts.append({**base_headers, "x-api-key": api_key})
+        attempts.append({**base_headers, "api-key": api_key})
+    # Последняя попытка — без заголовков: часть CDN считает их лишними.
+    attempts.append({})
 
-    note = f"HTTP {status}" if status else type(exc).__name__
-    if status in (401, 403):
+    # Ключ в адресе: некоторые CDN принимают его только так.
+    urls = [url]
+    if api_key:
+        sep = "&" if "?" in url else "?"
+        urls.append(f"{url}{sep}api_key={api_key}")
+        urls.append(f"{url}{sep}key={api_key}")
+
+    last_exc = None
+    last_status = None
+    last_body = ""
+    for candidate in urls:
+        for headers in attempts:
+            result = _try(candidate, headers)
+            if isinstance(result, tuple):
+                return result
+            last_exc = result
+            resp = getattr(result, "response", None)
+            last_status = getattr(resp, "status_code", None)
+            if resp is not None:
+                try:
+                    last_body = (resp.text or "")[:200]
+                except Exception:  # noqa: BLE001
+                    last_body = ""
+            # 404 и прочие содержательные ошибки сменой заголовков не лечатся.
+            if last_status not in (401, 403):
+                break
+        if last_status not in (401, 403):
+            break
+
+    note = f"HTTP {last_status}" if last_status else type(last_exc).__name__
+    if last_status in (401, 403):
         note += " — ссылка закрыта провайдером, нужен доступ или ключ"
+    if last_body:
+        note += f": {last_body}"
     return None, f"{url} ({note})"
 
 
@@ -312,6 +350,9 @@ class ConnectionProvider(AIProvider):
         payload: dict = {"model": model, "prompt": request.prompt, "n": request.n}
         if self.conn.kind == "openai":
             payload["size"] = f"{request.size[0]}x{request.size[1]}"
+            # base64 в ответе надёжнее ссылки: CDN провайдера часто закрыт
+            # для скачивания, и картинка теряется уже после генерации.
+            payload["response_format"] = "b64_json"
         if request.init_image_url:
             payload[self._edit_param()] = request.init_image_url
         elif request.init_image:
@@ -339,6 +380,10 @@ class ConnectionProvider(AIProvider):
         headers = self._headers()
         timeout = self.conn.timeout
 
+        # Одна сессия на запрос: cookie, поставленные сервисом при генерации,
+        # нужны и при скачивании картинки по выданной ссылке.
+        session = requests.Session()
+
         resp = None
         try:
             if self.conn.kind == "stability":
@@ -355,11 +400,11 @@ class ConnectionProvider(AIProvider):
                     buf = BytesIO()
                     request.init_image.save(buf, "PNG")
                     files["image"] = ("image.png", buf.getvalue(), "image/png")
-                resp = requests.post(
+                resp = session.post(
                     url, headers=headers, files=files, data=data, timeout=timeout
                 )
             else:
-                resp = requests.post(
+                resp = session.post(
                     url, headers=headers, json=self._payload(request), timeout=timeout
                 )
             resp.raise_for_status()
@@ -379,7 +424,7 @@ class ConnectionProvider(AIProvider):
                 log.warning("Повтор минимальным запросом после HTTP %s", code)
                 retry = None
                 try:
-                    retry = requests.post(
+                    retry = session.post(
                         url, headers=headers, json=minimal, timeout=timeout
                     )
                     retry.raise_for_status()
@@ -410,7 +455,9 @@ class ConnectionProvider(AIProvider):
             return AIResult(error="не удалось разобрать ответ провайдера")
 
         errors: list[str] = []
-        images, _ = _collect_images_from_json(data, self.conn.api_key, errors)
+        images, _ = _collect_images_from_json(
+            data, self.conn.api_key, errors, session=session
+        )
         if not images:
             message = ""
             if isinstance(data, dict):

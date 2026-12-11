@@ -22,8 +22,7 @@ pip install -r requirements.txt
 ## Запуск
 
 ```bash
-source .venv/bin/activate
-python -m anna.main
+.venv/bin/python -m anna.main
 ```
 
 ## Настройки и профили

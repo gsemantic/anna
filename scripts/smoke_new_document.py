@@ -20,6 +20,7 @@ def main() -> int:
     from PySide6.QtCore import Qt
 
     win = MainWindow()
+
     win.resize(1280, 800)
     win.show()
     app.processEvents()
@@ -34,7 +35,7 @@ def main() -> int:
 
     # 2. Создадим новый документ через создание ImageWindow.
     doc = ImageDocument.from_image(Image.new("RGBA", (400, 300), (255, 0, 0, 255)))
-    
+
     # Создадим окно так, как это делает new_document.
     image_win = ImageWindow(doc, win.theme, parent=win)
     image_win.setWindowTitle("Anna — новый документ")
@@ -57,7 +58,7 @@ def main() -> int:
         if not image_win.isVisible():
             print("-> False: ImageWindow не виден")
             ok = False
-        
+
         # Проверим, что это отдельное окно с флагом Qt.Window.
         print("ImageWindow имеет флаг Qt.Window:", bool(image_win.windowFlags() & Qt.Window))
         if not bool(image_win.windowFlags() & Qt.Window):

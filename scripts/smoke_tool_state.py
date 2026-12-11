@@ -50,13 +50,16 @@ def main() -> int:
     sync2_ok = btns == ["brush"] and combo == "brush" and menu == ["brush"]
     print("Подсветка после set_tool('brush'):", btns, combo, menu, sync2_ok)
 
-    win.tools._buttons["select"].click()
+    win.tools._buttons["select_rect"].click()
     app.processEvents()
     btns, combo, menu = state()
     sync3_ok = (
-        win.canvas.tool == "select" and btns == ["select"] and combo == "select" and menu == ["select"]
+        win.canvas.tool == "select_rect"
+        and btns == ["select_rect"]
+        and combo == "select_rect"
+        and menu == ["select_rect"]
     )
-    print("Клик по кнопке 'Выделение':", win.canvas.tool, btns, combo, menu, sync3_ok)
+    print("Клик по кнопке 'Прямоуг. выделение':", win.canvas.tool, btns, combo, menu, sync3_ok)
 
     ok = default_ok and loaded_ok and sync_ok and sync2_ok and sync3_ok
     print("Всё работает:", ok)

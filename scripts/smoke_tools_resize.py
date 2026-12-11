@@ -20,7 +20,7 @@ def main() -> int:
     app.processEvents()
 
     ok = True
-    for key in ("tools", "canvas", "layers", "ai"):
+    for key in ("canvas", "layers", "ai"):
         w = win.docks.windows[key]
         before = w.size()
         w.resize(before.width(), 400)

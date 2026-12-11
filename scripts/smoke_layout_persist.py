@@ -36,9 +36,10 @@ def main() -> int:
     for _ in range(3):
         app.processEvents()
 
+    # ToolsPanel (win.tools) — отдельное окно QMainWindow, не DockWindow,
+    # поэтому в состоянии раскладки доков не участвует.
     target = {
         "canvas": QRect(40, 60, 500, 400),
-        "tools": QRect(560, 60, 300, 120),
         "layers": QRect(560, 200, 300, 240),
         "ai": QRect(880, 60, 320, 380),
     }

@@ -5,8 +5,9 @@ from __future__ import annotations
 import logging
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QKeySequence, QPainter
+from PySide6.QtGui import QAction, QColor, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QDialog,
     QDialogButtonBox,
@@ -50,6 +51,29 @@ from .tools_panel import ToolsPanel
 log = logging.getLogger(__name__)
 
 
+class _GridCache:
+    """Кэш сетки в QPixmap: строится один раз на размер/цвет/шаг, переиспользуется."""
+
+    def __init__(self, w: int, h: int, cell: int, color, grid_step: int = 0) -> None:
+        from PySide6.QtCore import QSize
+        from PySide6.QtGui import QPainter, QPixmap
+
+        self.size = QSize(w, h)
+        self.grid_color = color
+        self.grid_step = grid_step
+        pm = QPixmap(w, h)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setPen(color)
+        step = grid_step if grid_step > 0 else cell
+        for x in range(0, w, step):
+            p.drawLine(x, 0, x, h)
+        for y in range(0, h, step):
+            p.drawLine(0, y, w, y)
+        p.end()
+        self.pixmap = pm
+
+
 class _Workspace(QWidget):
     """Рабочая область с фоном-сеткой и фильтром кликов вне окон."""
 
@@ -57,6 +81,7 @@ class _Workspace(QWidget):
         super().__init__()
         self.main = main
         self.setAutoFillBackground(True)
+        self._grid_cache: _GridCache | None = None
 
     def setVisible(self, visible: bool) -> None:  # noqa: N802
         if not visible:
@@ -82,13 +107,29 @@ class _Workspace(QWidget):
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor(theme.workspace))
         if self.main.docks.grid_on:
-            painter.setPen(QColor(theme.grid))
+            # Рисуем через QPixmap-кэш: при частом ресайзе главного окна
+            # (или повороте экрана) это не нагружает отрисовку сотнями линий.
+            # Шаг сетки рабочей области — docks.cell (настройка «Сетка»).
             c = self.main.docks.cell
-            for x in range(0, self.width(), c):
-                painter.drawLine(x, 0, x, self.height())
-            for y in range(0, self.height(), c):
-                painter.drawLine(0, y, self.width(), y)
+            step = c
+            w, h = self.width(), self.height()
+            cache = self._grid_cache
+            if (
+                cache is None
+                or cache.size != self.size()
+                or cache.grid_color != QColor(theme.grid)
+                or getattr(cache, "grid_step", 0) != step
+            ):
+                cache = _GridCache(w, h, c, QColor(theme.grid), step)
+                self._grid_cache = cache
+            painter.drawPixmap(0, 0, cache.pixmap)
         painter.end()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        # Сбрасываем кэш: сетка перестраивается при следующем перерисовании,
+        # иначе она сдвигалась/обрезалась при изменении размера рабочей области.
+        self._grid_cache = None
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         self.setFocus()
@@ -111,6 +152,8 @@ class MainWindow(QMainWindow):
         self._save_options: dict = {}
         self._image_windows: list[ImageWindow] = []
         self._doc_windows: list[tuple] = []
+        self._last_image_window: ImageWindow | None = None
+        self._active_image_window: ImageWindow | None = None
 
         self.workspace = _Workspace(self)
         self.setCentralWidget(self.workspace)
@@ -118,9 +161,17 @@ class MainWindow(QMainWindow):
         self.docks = DockManager(self.workspace, self.settings)
 
         self.canvas = Canvas(self.doc)
+        # ToolsPanel — отдельное QMainWindow (Qt.Tool + StaysOnTop):
+        # привязан к self.canvas по умолчанию; при активации ImageWindow
+        # вызывается tools.set_canvas(win.canvas).
         self.tools = ToolsPanel(self.canvas)
-        self.layers = LayersPanel(lambda: self.doc, self._on_layers_changed)
+        self.tools.show()
+        self.layers = LayersPanel(lambda: self._active_doc(), self._on_layers_changed)
         self.ai = AIPanel(lambda: self.doc, self._on_ai_result)
+
+        # Добавляем слоевые операции в контекстное меню холста
+        self.canvas.context_menu_builder = self._canvas_context_menu
+        self.canvas.layerMoved.connect(lambda: self.layers.refresh())
 
         self._build_docks()
         self._build_menu()
@@ -147,7 +198,8 @@ class MainWindow(QMainWindow):
     # --- дочерние окна ---
     def _build_docks(self) -> None:
         self.docks.add("canvas", "Холст", self.canvas)
-        self.docks.add("tools", "Инструменты", self.tools)
+        # self.tools — отдельное QMainWindow (Qt.Tool + StaysOnTop):
+        # не добавляется в DockManager, управляется вручную.
         self.docks.add("layers", "Слои", self.layers)
         self.docks.add("ai", "AI", self.ai)
 
@@ -167,30 +219,31 @@ class MainWindow(QMainWindow):
         act.blockSignals(False)
 
     def _default_layout(self) -> None:
-        self.tools.parentWidget().setGeometry(QRect(20, 20, 980, 110))
-        self.canvas.parentWidget().setGeometry(QRect(20, 140, 620, 440))
-        self.layers.parentWidget().setGeometry(QRect(660, 140, 340, 200))
-        self.ai.parentWidget().setGeometry(QRect(660, 360, 340, 340))
-        placed = {"canvas", "tools", "layers", "ai"}
+        # Пустой холст (canvas) не показываем по умолчанию: настоящим холстом
+        # считается окно с открытым документом (ImageWindow). Панель скрыта.
+        canvas_win = self.docks.windows.get("canvas")
+        if canvas_win is not None:
+            canvas_win.set_user_visible(False)
+        # Панель инструментов — отдельное окно (self.tools), расставляем его
+        # рядом с окном документа при первом запуске.
+        self.tools.setGeometry(QRect(20, 20, 560, 420))
+        self.layers.parentWidget().setGeometry(QRect(660, 20, 340, 200))
+        self.ai.parentWidget().setGeometry(QRect(660, 240, 340, 340))
+        placed = {"layers", "ai"}
         extras = [w for k, w in self.docks.windows.items() if k not in placed]
         if extras:
             x, y = 20, 600
             for win in extras:
+                if not win.isVisible():
+                    continue
                 win.setGeometry(QRect(x, y, 380, 320))
                 x += 400
                 if x + 380 > max(self.workspace.width(), 1000):
                     x = 20
                     y += 340
         for win in self.docks.windows.values():
-            win.raise_()
-    def changeEvent(self, event) -> None:  # noqa: N802
-        if event.type() == QEvent.WindowStateChange:
-            if self.isMinimized():
-                for win in self.docks.windows.values():
-                    win.setProperty("was_visible", win.user_visible)
-        super().changeEvent(event)
-        if event.type() == QEvent.WindowStateChange and not self.isMinimized():
-            QTimer.singleShot(0, self._restore_children)
+            if win.isVisible():
+                win.raise_()
 
     def _restore_children(self) -> None:
         for win in self.docks.windows.values():
@@ -198,14 +251,49 @@ class MainWindow(QMainWindow):
                 win.setParent(self.workspace)
                 win.show()
                 win.raise_()
-            if not getattr(self, "_layout_restored", False):
-                self._default_layout()
+        if not getattr(self, "_layout_restored", False):
+            self._default_layout()
 
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        super().resizeEvent(event)
-        # При уменьшении главного окна дочерние окна не должны уезжать
-        # за пределы рабочей области (заголовок остаётся доступным).
-        self.docks.clamp_all()
+    def changeEvent(self, event) -> None:  # noqa: N802
+        state_changed = event.type() == QEvent.WindowStateChange
+        if state_changed and self.isMinimized():
+            for win in self.docks.windows.values():
+                win.setProperty("was_visible", win.user_visible)
+        super().changeEvent(event)
+        if state_changed:
+            self._sync_fullscreen_action()
+            if not self.isMinimized():
+                QTimer.singleShot(0, self._restore_children)
+        # Когда пользователь переходит на документное окно, WM возвращает
+        # активацию главному окну и может поднять его поверх. Поднимаем активное
+        # ImageWindow обратно — но только один раз на переход, чтобы не вступить
+        # в конкуренцию за фокус.
+        elif event.type() == QEvent.ActivationChange and self.isActiveWindow():
+            if not getattr(self, "_last_was_active", False):
+                self._raise_active_image_windows()
+            self._last_was_active = True
+        elif event.type() == QEvent.ActivationChange and not self.isActiveWindow():
+            self._last_was_active = False
+            if not self.isMinimized():
+                QTimer.singleShot(0, self._restore_children)
+    # --- полноэкранный режим (F11) ---
+    def toggle_fullscreen(self) -> None:
+        """Переключить полноэкранный режим (F11)."""
+        if self.isFullScreen():
+            self.showNormal()
+            self.statusBar().showMessage("Из полноэкранного режима", 2000)
+        else:
+            self.showFullScreen()
+            self.statusBar().showMessage("Полноэкранный режим (F11 — вернуть)", 2000)
+        self._sync_fullscreen_action()
+
+    def _sync_fullscreen_action(self) -> None:
+        """Обновить галочку пункта меню для полноэкранного режима."""
+        act = getattr(self, "_fullscreen_action", None)
+        if act is not None:
+            act.blockSignals(True)
+            act.setChecked(self.isFullScreen())
+            act.blockSignals(False)
 
     # --- тема ---
     def _apply_theme(self) -> None:
@@ -228,6 +316,9 @@ class MainWindow(QMainWindow):
         # Отдельные окна документов используют то же оформление.
         for win in getattr(self, "_image_windows", []):
             win.apply_theme(self.theme)
+        # Панель инструментов — отдельное окно, применяем тему
+        self.tools.setStyleSheet(self.theme.qss())
+        self.tools.apply_theme(self.theme)
 
     # --- меню ---
     def _build_menu(self) -> None:
@@ -247,10 +338,28 @@ class MainWindow(QMainWindow):
         view_menu = mb.addMenu("&Вид")
         self._view_menu = view_menu
         for key, win in self.docks.windows.items():
+            # Пустой холст не показываем переключателем: вместо него пункт
+            # «Холст» открывает окно с документом.
+            if key == "canvas":
+                continue
             self._add_view_action(view_menu, key, win)
+        # Пункт «Холст» — открывает окно с документом (не пустой холст).
+        canvas_menu_act = QAction("&Холст", self)
+        canvas_menu_act.triggered.connect(self.open_canvas_with_document)
+        view_menu.addAction(canvas_menu_act)
         view_menu.addSeparator()
         view_menu.addAction("Разложить по сетке", self.docks.arrange_grid)
         view_menu.addAction("Сохранить состояние", self._save_layout)
+        view_menu.addSeparator()
+        act_fs = QAction("Полноэкранный режим", self, checkable=True)
+        act_fs.setShortcut(QKeySequence(Qt.Key_F11))
+        act_fs.triggered.connect(self.toggle_fullscreen)
+        view_menu.addAction(act_fs)
+        self._fullscreen_action = act_fs
+        # QShortcut для F11 (работает при любом фокусе окна)
+        self._fs_shortcut = QShortcut(QKeySequence(Qt.Key_F11), self)
+        self._fs_shortcut.activated.connect(self.toggle_fullscreen)
+        self._build_zoom_shortcuts()
 
         grid_menu = view_menu.addMenu("Сетка")
         self._grid_actions: dict[str, QAction] = {}
@@ -274,6 +383,11 @@ class MainWindow(QMainWindow):
             act.triggered.connect(lambda _=False, s=size: self._set_grid_cell(s))
             grid_menu.addAction(act)
             self._grid_actions[f"cell_{size}"] = act
+
+        # Шаг сетки холста / делений линейки (px изображения), общий для всех окон
+        act_step = QAction("Шаг сетки и линейки…", self)
+        act_step.triggered.connect(self._on_set_grid_step)
+        grid_menu.addAction(act_step)
 
         theme_menu = mb.addMenu("О&формление")
         self._theme_actions: dict[str, QAction] = {}
@@ -308,25 +422,35 @@ class MainWindow(QMainWindow):
         prof_menu.addAction("Сохранить профиль...", self._save_profile)
         prof_menu.addAction("Загрузить профиль...", self._load_profile)
 
+        # Инструменты теперь в меню «Вид» (как в окне документа)
+        # Меню «Инструменты» оставляем для совместимости, но скрываем
+        # (можно удалить, если не нужно)
         tools_menu = mb.addMenu("Инстру&менты")
-        self._tool_actions: dict[str, QAction] = {}
-        for tool, title in (
-            ("select", "Выделение"),
-            ("brush", "Кисть"),
-            ("eraser", "Ластик"),
-            ("picker", "Пипетка"),
-            ("hand", "Рука"),
-        ):
-            act = QAction(title, self, checkable=True)
-            act.setChecked(tool == self.canvas.tool)
+        tools_menu.menuAction().setVisible(False)
 
-            def _set_tool(checked, t=tool):
+        view_menu = self.menuBar().findChild(type(self.menuBar()), "viewMenu")
+        if view_menu is None:
+            view_menu = self.menuBar().addMenu("&Вид")
+            view_menu.setObjectName("viewMenu")
+
+        # Добавляем раздел инструментов в меню «Вид»
+        from .tools_panel import TOOLS
+
+        self._tool_actions: dict[str, QAction] = {}
+        tool_submenu = view_menu.addMenu("Активный инструмент")
+        for tool_id, _, title, shortcut in TOOLS:
+            act = QAction(title, self, checkable=True)
+            if shortcut:
+                act.setShortcut(QKeySequence(shortcut))
+            act.setChecked(tool_id == self.canvas.tool)
+
+            def _set_tool(checked, t=tool_id):
                 if checked:
                     self.canvas.set_tool(t)
 
             act.toggled.connect(_set_tool)
-            tools_menu.addAction(act)
-            self._tool_actions[tool] = act
+            tool_submenu.addAction(act)
+            self._tool_actions[tool_id] = act
         self.canvas.toolChanged.connect(self._sync_tool_actions)
 
     def _sync_tool_actions(self, tool: str) -> None:
@@ -340,6 +464,11 @@ class MainWindow(QMainWindow):
     def _set_grid_visible(self, enabled: bool) -> None:
         self.docks.set_grid_enabled(enabled)
         self.workspace.update()
+        # Синхронизируем сетку во всех открытых окнах документов
+        for win in getattr(self, "_image_windows", []):
+            if win.canvas is not None:
+                win.canvas.show_grid = enabled
+                win.canvas.update()
         self.statusBar().showMessage(
             "Сетка включена" if enabled else "Сетка выключена", 2000
         )
@@ -358,15 +487,95 @@ class MainWindow(QMainWindow):
                 act.blockSignals(True)
                 act.setChecked(int(key.split("_")[1]) == size)
                 act.blockSignals(False)
+        # Синхронизируем шаг сетки во всех окнах документов
+        for win in getattr(self, "_image_windows", []):
+            if win.canvas is not None:
+                win.canvas.grid_size = size
+                win.canvas.update()
+        self.workspace._grid_cache = None
         self.workspace.update()
         self.statusBar().showMessage(f"Шаг сетки: {size} px", 2000)
+
+    # --- шаг сетки холста и линейки ---
+    def _current_grid_step(self) -> int:
+        s = int(self.settings.get("ui.grid_step", 200) or 200)
+        return max(1, s)
+
+    def _on_set_grid_step(self) -> None:
+        """Диалог: выбрать шаг сетки холста и делений линейки (px изображения)."""
+        from .image_window import _GridStepDialog
+
+        dlg = _GridStepDialog(self, current=self._current_grid_step())
+        if dlg.exec() != QDialog.Accepted:
+            return
+        step = dlg.chosen()
+        self.settings.set("ui.grid_step", step)
+        self.settings.save()
+        # Применяем во всех открытых окнах документов
+        for win in getattr(self, "_image_windows", []):
+            if win.canvas is not None:
+                win.canvas.grid_size = step
+                win.canvas.update()
+            for ruler in (getattr(win, "_h_ruler", None), getattr(win, "_v_ruler", None)):
+                if ruler is not None:
+                    ruler.set_tick_step(step)
+        # Пересчитать кэш сетки рабочей области
+        self.workspace._grid_cache = None
+        self.workspace.update()
+        self.statusBar().showMessage(f"Шаг сетки/линейки: {step} px", 2000)
+
+    def _active_doc(self) -> ImageDocument | None:
+        """Документ, который показывает панель слоёв.
+
+        Панель слоёв следует за последним активным окном с документом.
+        Если окна закрыты — возвращаем встроенный документ (self.doc).
+        """
+        win = getattr(self, "_active_image_window", None)
+        if win is not None and win.doc is not None and win.isVisible():
+            return win.doc
+        win = getattr(self, "_last_image_window", None)
+        if win is not None and win.doc is not None and win.isVisible():
+            return win.doc
+        return self.doc
+
+    def _build_zoom_shortcuts(self) -> None:
+        """Глобальные хоткеи масштабирования холста: Ctrl++ / Ctrl+-."""
+        for seq in ("Ctrl++", "Ctrl+=", "Ctrl+Shift++", "Ctrl+Shift+="):
+            sc = QShortcut(QKeySequence(seq), self)
+            sc.activated.connect(self._zoom_in)
+        for seq in ("Ctrl+-", "Ctrl+_", "Ctrl+Shift+-"):
+            sc = QShortcut(QKeySequence(seq), self)
+            sc.activated.connect(self._zoom_out)
+
+    def _zoom_in(self) -> None:
+        if self.canvas is not None:
+            self.canvas.zoom_in()
+
+    def _zoom_out(self) -> None:
+        if self.canvas is not None:
+            self.canvas.zoom_out()
 
     # --- слои ---
     def _on_layers_changed(self) -> None:
         """После правки слоёв перерисовать холст."""
+        win = getattr(self, "_active_image_window", None) or getattr(self, "_last_image_window", None)
+        if win is not None and win.doc is not None:
+            win.canvas.refresh()
         if self.canvas is not None:
             self.canvas.refresh()
 
+    def _canvas_context_menu(self, menu) -> None:
+        """Дополнить контекстное меню холста операциями со слоями."""
+        menu.addAction("+ Новый слой", self.layers.add_layer)
+        menu.addAction("Дублировать слой", self.layers.duplicate_layer)
+        menu.addSeparator()
+        menu.addAction("▲ Выше", lambda: self.layers.move_layer(1))
+        menu.addAction("▼ Ниже", lambda: self.layers.move_layer(-1))
+        menu.addSeparator()
+        menu.addAction("Слить видимые", self.layers.merge_visible)
+        menu.addAction("Слить все", self.layers.merge_all)
+        menu.addSeparator()
+        menu.addAction("− Удалить слой", self.layers.remove_layer)
     # --- AI ---
     def _on_ai_result(self, image) -> None:
         if image is None:
@@ -420,29 +629,171 @@ class MainWindow(QMainWindow):
             menu.setObjectName("pluginsMenu")
         menu.addAction(action)
 
+    def _remove_image_window(self, win: ImageWindow) -> None:
+        """Убрать окно холста из списков после его уничтожения."""
+        if win in self._image_windows:
+            self._image_windows.remove(win)
+        if win is self._active_image_window:
+            self._active_image_window = self._image_windows[-1] if self._image_windows else None
+        if win is self._last_image_window:
+            self._last_image_window = self._image_windows[-1] if self._image_windows else None
+
+    def _save_last_image_window_geometry(self) -> None:
+        """Сохранить последнюю позицию/размер окна с документом.
+
+        Используем frameGeometry: для топ-окна move() задаёт позицию рамки,
+        а geometry() — клиентскую область, из-за чего был бы системный сдвиг.
+        """
+        win = self._last_image_window or (
+            self._image_windows[-1] if self._image_windows else None
+        )
+        if win is None:
+            return
+        g = win.frameGeometry()
+        self.settings.set(
+            "last_session.image_window",
+            {"x": g.x(), "y": g.y(), "w": g.width(), "h": g.height()},
+        )
+        self.settings.save()
+
+    def _apply_last_image_window_geometry(self, win: ImageWindow) -> None:
+        """Применить к окну с документом сохранённую позицию/размер."""
+        data = self.settings.get("last_session.image_window")
+        if not isinstance(data, dict):
+            return
+        try:
+            x = int(data.get("x", 0))
+            y = int(data.get("y", 0))
+            w = int(data.get("w", 800))
+            h = int(data.get("h", 600))
+        except (TypeError, ValueError):
+            return
+        # Ограничим размеры в разумных пределах.
+        w = max(200, min(w, 4096))
+        h = max(200, min(h, 4096))
+        # Не давать окну улететь за пределы рабочей области экрана:
+        # если сохранённая позиция за границей (другой монитор и т.п.),
+        # сдвигаем в видимую область.
+        screen = QApplication.screenAt(QPoint(x, y))
+        if screen is None:
+            screen = QApplication.screens()[0] if QApplication.screens() else None
+        if screen is not None:
+            area = screen.availableGeometry()
+            x = max(area.x(), min(x, area.right() - w + 1))
+            y = max(area.y(), min(y, area.bottom() - h + 1))
+        # move()/resize() на топ-окне задают позицию и размер рамки —
+        # это согласуется с сохранённым frameGeometry().
+        win.resize(w, h)
+        win.move(x, y)
+
+    def _show_image_window(self, win: ImageWindow, title: str) -> None:
+        """Показать отдельное окно документа и держать его активным.
+
+        Прежнее окно (потерявшее фокус) не должно проваливаться под главное:
+        поднимаем его в стек Windows до того, как новое окно получит фокус.
+        """
+        win.setWindowTitle(title)
+        previous = getattr(self, "_last_image_window", None)
+        if previous is not None and previous is not win and previous.isVisible():
+            previous.raise_()
+        self._image_windows.append(win)
+        self._last_image_window = win
+        self._active_image_window = win
+        # Контекстное меню со слоевыми операциями для холста этого окна
+        win.canvas.context_menu_builder = self._canvas_context_menu
+        win.canvas.layerMoved.connect(lambda: self.layers.refresh())
+        # Синхронизируем состояние сетки с главным окном
+        win.canvas.show_grid = self.docks.grid_on
+        win.canvas.set_grid_color(QColor(self.theme.grid))
+        # Применяем сохранённый шаг сетки холста и делений линейки
+        step = self._current_grid_step()
+        win.canvas.grid_size = step
+        win._h_ruler.set_tick_step(step)
+        win._v_ruler.set_tick_step(step)
+        win.canvas.update()
+        win.destroyed.connect(
+            lambda *_, w=win: self._remove_image_window(w)
+        )
+        # При закрытии окна с документом сохраняем его геометрию — чтобы при
+        # повторном создании (в той же сессии) оно открылось там же.
+        win._on_closed = self._on_image_window_closed
+        # При активации окна (переключение фокуса) переключаем панели
+        win.activated.connect(lambda w=win: self._on_image_window_activated(w))
+        # Немедленно привязываем панель инструментов к новому холсту
+        self.tools.set_canvas(win.canvas)
+        # Открыть там же, где было окно с документом ранее: применяем геометрию
+        # до показа (move+resize на топ-окне) и повторяем после показа,
+        # т.к. некоторые WM игнорируют позицию при первом open.
+        self._apply_last_image_window_geometry(win)
+        win.show()
+        # Повторно применяем после показа: некоторые WM при первом open
+        # игнорируют позицию нераскрытого окна, и только после show() её
+        # можно «додавить».
+        QTimer.singleShot(0, lambda: self._apply_last_image_window_geometry(win))
+        QTimer.singleShot(100, lambda: self._apply_last_image_window_geometry(win))
+        win.activateWindow()
+        # Поднимаем все окна холстов, чтобы новое оказалось поверх остальных,
+        # а предшественники не провалились под главное окно.
+        self._raise_active_image_windows()
+        win.raise_()
+        # Обновляем панель слоёв для нового документа
+        self.layers.refresh()
+
+    def _on_image_window_activated(self, win: ImageWindow) -> None:
+        """Окно документа получило фокус — переключаем панели на него."""
+        self._active_image_window = win
+        self.layers.refresh()
+        # Панель инструментов привязывается к активному холсту
+        if win.canvas is not None:
+            self.tools.set_canvas(win.canvas)
+        # Окно инструментов остаётся поверх ImageWindow:
+        # поднимаем его, чтобы не провалилось под документное окно.
+        self.tools.raise_()
+
+    def _on_image_window_closed(self, win: ImageWindow) -> None:
+        """Сохранить геометрию закрываемого окна с документом."""
+        g = win.frameGeometry()
+        self.settings.set(
+            "last_session.image_window",
+            {"x": g.x(), "y": g.y(), "w": g.width(), "h": g.height()},
+        )
+        self.settings.save()
+        was_active = win is getattr(self, "_active_image_window", None)
+        self._remove_image_window(win)
+        # Если закрылось активное окно — переключаем панель слоёв на
+        # следующее окно (или на встроенный документ).
+        if was_active:
+            self.layers.refresh()
+
     # --- файлы ---
-    def new_document(self) -> None:
+    def new_document(self, default_preset: str | None = None) -> None:
         """Создать новый документ в отдельном окне (не прячется под главным)."""
-        dlg = NewDocumentDialog(self)
+        dlg = NewDocumentDialog(self, default_preset=default_preset)
         if dlg.exec() != NewDocumentDialog.Accepted:
             return
         doc = dlg.create_document()
-        # Без parent: окно не прячется под главным при потере фокуса.
+        # Окно создаём без родителя: оно не прячется под главным при потере фокуса.
         win = ImageWindow(doc, self.theme)
-        win.setWindowTitle("Anna — новый документ")
-        # Держим ссылку: без родителя окно иначе может быть удалено сборщиком.
-        self._image_windows.append(win)
-        win.destroyed.connect(
-            lambda *_, w=win: self._image_windows.remove(w)
-            if w in self._image_windows
-            else None
-        )
-        win.show()
-        win.activateWindow()
+        self._show_image_window(win, "Anna — новый документ")
+        self.layers.refresh()
+
+    def auto_show_new_document(self) -> None:
+        """При старте: показать диалог «Новый документ» с пресетом А4 (300 dpi)."""
+        self.new_document(default_preset="A4 (300 dpi)")
+
+    def open_canvas_with_document(self) -> None:
+        """Открыть окно холста с документом.
+
+        Пункт меню «Холст» больше не показывает пустой холст, а открывает
+        окно с документом (диалог «Новый документ» с пресетом А4).
+        """
+        self.new_document(default_preset="A4 (300 dpi)")
 
     def _open_canvas_window(self, doc: ImageDocument, title: str) -> None:
         """Открыть документ отдельным окном-холстом (как окно «Холст»)."""
         canvas = Canvas(doc)
+        canvas.context_menu_builder = self._canvas_context_menu
+        canvas.layerMoved.connect(lambda: self.layers.refresh())
         key = f"doc_{len(self._doc_windows) + 1}"
         win = self.docks.add(key, title, canvas)
         # Каскадом, чтобы новое окно не накрывало предыдущее целиком.
@@ -458,7 +809,10 @@ class MainWindow(QMainWindow):
         canvas._fit_to_view()
 
     def open_file(self) -> None:
-        """Открыть файл: если документ уже открыт — добавить его новым слоем."""
+        """Открыть файл: добавить изображение слоем к последнему окну с документом.
+
+        Если отдельное окно с документом ещё не открыто, создаём его.
+        """
         path, _ = QFileDialog.getOpenFileName(
             self, "Открыть", "", file_dialog_filter()
         )
@@ -469,16 +823,34 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "Ошибка", str(exc))
             return
-        if self.doc is None:
-            self._load_as_new_doc(img, path)
-        else:
-            from ..images.document import Layer
+        from ..images.document import Layer
 
-            self.doc.add_layer(Layer(Path(path).stem, img.convert("RGBA")))
-            self.canvas.document = self.doc
-            self.canvas.refresh()
+        win = self._last_image_window
+        if win is None or win.doc is None:
+            doc = ImageDocument.from_image(img, path)
+            win = ImageWindow(doc, self.theme)
+            self._show_image_window(win, f"Anna — {path.rsplit('/', 1)[-1]}")
+            self.layers.refresh()
+            self.statusBar().showMessage(f"Открыт документ: {Path(path).name}", 3000)
+            return
+        name = Path(path).stem
+        win.doc.add_layer(Layer(name, img.convert("RGBA")))
+        win.canvas.refresh()
+        self.layers.refresh()
+        self._raise_active_image_windows()
+        self.statusBar().showMessage(f"Добавлен слой: {name}", 3000)
+
+    def _raise_active_image_windows(self) -> None:
+        """Поднять все окна холстов над главным окном, не забирая фокус.
+
+        При активации нового окна документа предыдущие не должны проваливаться
+        под главное окно — поднимаем их все.
+        """
+        for win in getattr(self, "_image_windows", []):
+            if win.isVisible():
+                win.raise_()
+
     def open_file_in_new_window(self) -> None:
-        """Открыть файл в отдельном окне ImageWindow."""
         path, _ = QFileDialog.getOpenFileName(
             self, "Открыть в новом окне", "", file_dialog_filter()
         )
@@ -493,28 +865,7 @@ class MainWindow(QMainWindow):
         doc = ImageDocument.from_image(img, path)
         # Без parent: окно не прячется под главным при потере фокуса.
         win = ImageWindow(doc, self.theme)
-        name = path.rsplit("/", 1)[-1]
-        win.setWindowTitle(f"Anna — {name}")
-        # Держим ссылку: без родителя окно иначе может быть удалено сборщиком.
-        self._image_windows.append(win)
-        win.destroyed.connect(
-            lambda *_, w=win: self._image_windows.remove(w)
-            if w in self._image_windows
-            else None
-        )
-        win.show()
-        win.activateWindow()
-        win = ImageWindow(doc, self.theme, parent=self)
-        name = path.rsplit("/", 1)[-1]
-        win.setWindowTitle(f"Anna — {name}")
-        # Держим ссылку: без родителя окно иначе может быть удалено сборщиком.
-        self._image_windows.append(win)
-        win.destroyed.connect(
-            lambda *_, w=win: self._image_windows.remove(w)
-            if w in self._image_windows
-            else None
-        )
-        win.show()
+        self._show_image_window(win, f"Anna — {path.rsplit('/', 1)[-1]}")
 
     def open_file_as_layer(self) -> None:
         """Добавить изображение как новый слой в текущий документ."""
@@ -728,6 +1079,19 @@ class MainWindow(QMainWindow):
         return False
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        # Сохраняем последнюю позицию/размер окна с документом — при новой
+        # сессии оно откроется там же.
+        self._save_last_image_window_geometry()
+        # Закрываем все отдельные окна документов: иначе они остаются открытыми
+        # и Qt (quitOnLastWindowClosed) не завершит приложение. Идём по копии
+        # списка: close() окна через _on_image_window_closed сам его мутирует.
+        for win in list(getattr(self, "_image_windows", [])):
+            win.close()
+        for win, canvas, doc in list(getattr(self, "_doc_windows", [])):
+            win.close()
+        # ToolsPanel — самостоятельное окно (Qt.Tool, parent None): без явного
+        # закрытия оно остаётся видимым и не даёт приложению завершиться.
+        self.tools.close()
         active = self.settings.get("active_profile", "default")
         data = self.profiles.load(active)
         data["windows"] = self.docks.save_state()

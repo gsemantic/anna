@@ -256,9 +256,15 @@ class DockWindow(QWidget):
             w.installEventFilter(self)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
-        etype = event.type()
+        # QLayoutItem (spacer items и т.п.) тоже приходят в фильтр —
+        # они не имеют .type(); отфильтровываем ДО обращения к event.type().
         if not isinstance(obj, QWidget):
             return super().eventFilter(obj, event)
+        etype = event.type()
+        if etype == QEvent.MouseButtonPress:
+            # Клик по содержимому тоже поднимает окно: иначе активное окно
+            # оставалось под соседним, хотя работают именно с ним.
+            self.raise_()
         if etype in (QEvent.MouseMove, QEvent.Enter):
             if self._resize_mode is None and self._drag_offset is None:
                 try:

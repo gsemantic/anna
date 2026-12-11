@@ -27,9 +27,11 @@ from PySide6.QtWidgets import (
 
 from ..ai.base import AIRequest
 from ..ai.connections import ConnectionStore
+from ..ai.history import AIHistory, HistoryEntry
 from ..ai.providers import ConnectionProvider
 from ..utils.yadisk import is_yadisk_url, resolve_yadisk_url
 from .ai_connections_dialog import AIConnectionsDialog
+from .ai_history_dialog import AIHistoryDialog
 from .ai_worker import run_async
 
 #: Предустановленные пропорции (label -> (w_ratio, h_ratio))
@@ -81,7 +83,9 @@ class AIPanel(QWidget):
         self.get_doc = get_doc
         self.on_result = on_result
         self.store = ConnectionStore()
+        self.history = AIHistory()
         self._last_images: list = []  # последние сгенерированные изображения
+        self._history_entry: HistoryEntry | None = None
 
         # Список сохранённых подключений (по имени).
         self.provider = QComboBox()
@@ -154,6 +158,11 @@ class AIPanel(QWidget):
         self.run.setMinimumHeight(32)
         self.run.clicked.connect(self._run)
 
+        self.btn_history = QPushButton("История")
+        self.btn_history.setMinimumHeight(32)
+        self.btn_history.setToolTip("История запросов: посмотреть и повторить")
+        self.btn_history.clicked.connect(self.open_history)
+
         self.status = QLabel("")
         self.status.setWordWrap(True)
 
@@ -201,7 +210,10 @@ class AIPanel(QWidget):
         n_row.addStretch(1)
         lay.addLayout(n_row)
 
-        lay.addWidget(self.run)
+        run_row = QHBoxLayout()
+        run_row.addWidget(self.run, 1)
+        run_row.addWidget(self.btn_history)
+        lay.addLayout(run_row)
         lay.addWidget(self.status)
         lay.addWidget(self.preview_area)
         lay.addStretch(1)
@@ -217,7 +229,13 @@ class AIPanel(QWidget):
 
         self.reload_connections()
         self.mode.currentIndexChanged.connect(self._update_edit_hint)
-        self.init_url.textChanged.connect(self._update_edit_hint)
+        self.init_url.textChanged.connect(self._on_init_url_changed)
+
+    def _on_init_url_changed(self, text: str) -> None:
+        """Ввод адреса источника переключает режим на edit."""
+        if text.strip() and self.mode.currentText() != "edit":
+            self.mode.setCurrentText("edit")
+        self._update_edit_hint()
 
     # --- пропорции ---
     def _on_aspect_changed(self) -> None:
@@ -295,6 +313,34 @@ class AIPanel(QWidget):
         dialog.exec()
         self.reload_connections()
 
+    # --- история ---
+    def open_history(self) -> None:
+        """Открыть журнал запросов; выбранный можно повторить."""
+        dialog = AIHistoryDialog(self.history, self)
+        if dialog.exec() == AIHistoryDialog.Accepted and dialog.chosen is not None:
+            self.apply_history(dialog.chosen)
+
+    def apply_history(self, entry: HistoryEntry) -> None:
+        """Подставить параметры записи истории в поля панели."""
+        self.prompt.setPlainText(entry.prompt)
+        # Сначала адрес источника: его ввод сам переключает режим на edit,
+        # поэтому режим выставляем после.
+        self.init_url.setText(entry.source_url)
+        idx = self.mode.findText(entry.mode)
+        if idx >= 0:
+            self.mode.setCurrentIndex(idx)
+        self.width.setValue(entry.width)
+        self.height.setValue(entry.height)
+        self.n_variants.setValue(entry.n)
+        if entry.model:
+            self.model.setText(entry.model)
+        if entry.connection:
+            pos = self.provider.findData(entry.connection)
+            if pos >= 0:
+                self.provider.setCurrentIndex(pos)
+        self._update_edit_hint()
+        self.status.setText(f"Параметры запроса от {entry.when} подставлены")
+
     # --- запуск ---
     def _run(self) -> None:
         conn = self.current_connection()
@@ -340,6 +386,7 @@ class AIPanel(QWidget):
         if not direct:
             self.status.setText(f"Ошибка Яндекс.Диска: {err}")
             self.run.setEnabled(True)
+            self._finish_history("ошибка", f"Яндекс.Диск: {err}")
             return
         self._do_generate(conn, init, direct)
 
@@ -357,34 +404,65 @@ class AIPanel(QWidget):
         self.status.setText("Генерация...")
         self.run.setEnabled(False)
         self.preview_area.setVisible(False)
+        # Запись в историю создаётся сразу: видно и упавшие запросы.
+        self._history_entry = self.history.add(
+            HistoryEntry(
+                prompt=req.prompt,
+                mode=self.mode.currentText(),
+                model=req.model,
+                connection=conn.name,
+                width=req.size[0],
+                height=req.size[1],
+                n=req.n,
+                source_url=url or "",
+                status="запуск",
+            )
+        )
         # Запрос уходит в фоновый поток: интерфейс не замерзает даже при
         # долгом ответе или недоступном сервере.
         run_async(lambda: provider.generate(req), self._on_gen_done, self)
+
+    def _finish_history(self, status: str, error: str = "") -> None:
+        """Отметить итог последнего запроса в истории."""
+        entry = self._history_entry
+        if entry is None:
+            return
+        entry.status = status
+        entry.error = error
+        self.history.update(entry)
+        self._history_entry = None
 
     def _on_gen_done(self, result) -> None:
         """Завершение генерации: пришло из фонового потока в GUI-поток."""
         self.run.setEnabled(True)
         if isinstance(result, Exception):
             self.status.setText(f"Ошибка: {result}")
+            self._finish_history("ошибка", str(result))
             return
         if not result.ok:
             self.status.setText(f"Ошибка: {result.error}")
+            self._finish_history("ошибка", str(result.error or ""))
             return
 
         self.status.setText("Готово")
         self._last_images = []
 
-        # Собираем все изображения
+        # Собираем все изображения. Провайдер кладёт первое изображение и в
+        # image, и в images — без проверки на дубли вариант задваивался.
         all_images = []
-        if result.image is not None:
-            all_images.append(result.image)
-        all_images.extend(result.images)
+        for img in ([result.image] if result.image is not None else []) + list(
+            result.images
+        ):
+            if img is not None and not any(img is seen for seen in all_images):
+                all_images.append(img)
 
         if not all_images:
             self.status.setText("Ошибка: нет изображений в ответе")
+            self._finish_history("ошибка", "нет изображений в ответе")
             return
 
         self._last_images = all_images
+        self._finish_history("готово")
 
         if len(all_images) == 1:
             # Один вариант — сразу применяем

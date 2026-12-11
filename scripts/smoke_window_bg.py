@@ -20,8 +20,9 @@ def main() -> int:
     app.processEvents()
 
     # 1) у окна задан фон-роль (WA_StyledBackground + DockWindow в QSS)
-    tools = win.docks.windows["tools"]
-    styled = tools.testAttribute(__import__("PySide6.QtCore", fromlist=["Qt"]).Qt.WA_StyledBackground)
+    # ToolsPanel больше не DockWindow — берём любое окно дока.
+    dock = win.docks.windows["canvas"]
+    styled = dock.testAttribute(__import__("PySide6.QtCore", fromlist=["Qt"]).Qt.WA_StyledBackground)
     print("WA_StyledBackground:", styled)
 
     # 2) эксклюзивность темы

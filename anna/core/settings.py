@@ -25,9 +25,11 @@ def config_dir() -> Path:
 DEFAULTS: dict[str, Any] = {
     "active_profile": "default",
     "grid": {"enabled": True, "cell": 20, "snap": True},
+    "ui": {"grid_step": 200},
     "windows": {},
     # Подключения к AI: список именованных записей и имя активной.
-    "ai": {"connections": [], "active": ""},
+    # history — журнал запросов (промпт, режим, размер, итог).
+    "ai": {"connections": [], "active": "", "history": []},
     "last_session": {},
 }
 

@@ -1,30 +1,52 @@
-"""Холст с инструментами ручного редактирования."""
+"""Холст с инструментами ручного редактирования.
+
+Наследует QWidget (не QScrollArea). Панорамирование — через смещение
+_pan_offset, зум — колёсиком мыши (Ctrl+колесо).
+"""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import (
-    QLabel,
-    QMenu,
-    QScrollArea,
-    QWidget,
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QColor,
+    QImage,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QTransform,
 )
+from PySide6.QtWidgets import QInputDialog, QMenu, QWidget
 
-from ..images.document import ImageDocument
+from PIL import Image as PILImage
+
+from ..images.document import ImageDocument, Layer
+from ..core.settings import get_settings
+from .guides import Guide
+
+# Минимальный размер перетаскивания выделения (px экрана) и минимальный
+# размер прямоугольника выделения (px изображения), иначе кликают без движения.
+SELECT_MIN_DRAG_PX = 3
+SELECT_MIN_SIZE_PX = 1
+
+# Порог «магической палочки»: максимальное отклонение каждого канала от
+# опорного цвета (RGB), которое считается тем же цветом.
+MAGIC_TOLERANCE_DEFAULT = 32
 
 
-# Минимальное смещение курсора (в пикселях экрана), при котором клик
-# считается началом выделения, а не одиночным нажатием.
-SELECT_MIN_DRAG_PX = 4
-# Минимальный размер выделения в пикселях изображения.
-SELECT_MIN_SIZE_PX = 2
 
 
-class Canvas(QScrollArea):
-    """Отображает документ и обрабатывает рисование/выделение."""
+class Canvas(QWidget):
+    """Отображает документ и обрабатывает рисование/выделение.
+
+    Панорамирование (инструмент «Рука») двигает _pan_offset.
+    Зум — Ctrl+колёсико мыши.
+    """
 
     toolChanged = Signal(str)
+    layerMoved = Signal()
+    viewChanged = Signal()  # испущен при изменении zoom/pan (для линеек)
+    guidesChanged = Signal()  # испущен при изменении списка/позиции направляющих
 
     def __init__(self, document: ImageDocument | None = None) -> None:
         super().__init__()
@@ -43,21 +65,158 @@ class Canvas(QScrollArea):
         self._panning = False
         self._pan_start: QPoint | None = None
         self._zoom = 1.0
-        self._label = QLabel(self)
-        self._label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-        self._label.setMouseTracking(True)
-        self.setWidget(self._label)
-        self.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-        self.setMouseTracking(True)
+        # Смещение изображения внутри виджета (для панорамирования).
+        self._pan_offset = QPoint(0, 0)
         self._pixmap: QPixmap | None = None
+        # Колбэк для дополнения контекстного меню (слоевые операции и т.п.)
+        self.context_menu_builder = None
+        # Перетаскивание слоя
+        self._moving_layer = False
+        self._move_start_doc: QPoint | None = None
+        self._drag_ox: int = 0
+        self._drag_oy: int = 0
+        self._drag_layer_idx: int = -1
+        self._base_pixmap: QPixmap | None = None  # все слои, кроме перемещаемого
+        self._single_pixmap: QPixmap | None = None  # только перемещаемый слой
+        # --- Состояние для новых инструментов ---
+        # Выделение в форме QPainterPath (для ellipse, lasso, poly, magic wand).
+        # Для прямоугольника selection_path = None, и используется QRect selection.
+        self.selection_path: QPainterPath | None = None
+        # Лассо / полилассо: собираем точки
+        self._lasso_points: list[QPoint] = []
+        self._poly_points: list[QPoint] = []
+        # Градиент: две опорные точки
+        self._gradient_p1: QPoint | None = None
+        # Перо / фигура: точки контура
+        self._pen_points: list[QPoint] = []
+        # Штамповка / исцеление: опорная точка источника (Alt-клик)
+        self._clone_source: QPoint | None = None
+        # Заливка (paint_bucket) — состояние «в процессе» не нужно, один клик.
+        # Фигура (shape): стартовая и текущая точка
+        self._shape_start: QPoint | None = None
+        self._shape_end: QPoint | None = None
+        # Превью градиента: текущая позиция курсора
+        self._gradient_preview_pos: QPoint | None = None
+        # Маска для magic_wand (PIL L)
+        self._selection_mask = None
+        # Сетка поверх изображения (как в Photoshop)
+        settings = get_settings()
+        self.show_grid = bool(settings.get("grid.enabled", True))
+        self.grid_size = int(settings.get("ui.grid_step", 200) or settings.get("grid.cell", 20))
+        # Основные линии бледные, промежуточные — ещё более бледные (полупрозрачные).
+        self.grid_color = QColor(170, 170, 170, 70)
+        self.grid_sub_color = QColor(180, 180, 180, 55)
+        # Число промежуточных линий между основными (None — авто по зуму).
+        self.grid_sub_divisions: int | None = None
+        # Направляющие (guides) поверх изображения, как в Photoshop
+        self.guides: list = []
+        self._dragging_guide_idx: int = -1
+        self.guides_color = QColor(90, 156, 255, 180)
+        self.show_guides = True
+        self.setMouseTracking(True)
         self.refresh()
 
-    def refresh(self) -> None:
+    def set_grid_color(self, color: QColor) -> None:
+        """Установить цвет сетки (вызывается из ImageWindow при смене темы).
+
+        Сетка делается бледной: основной цвет — полупрозрачный (alpha ~ 70),
+        промежуточные — ещё бледнее.
+        """
+        c = QColor(color)
+        if c.alpha() == 255:
+            c.setAlpha(70)
+        self.grid_color = c
+        a = max(0, min(255, (c.alpha() or 70) // 2))
+        r, g, b = c.red(), c.green(), c.blue()
+        bg_r, bg_g, bg_b = 60, 60, 60
+        br = (r * 50 + bg_r * 50) // 100
+        bg = (g * 50 + bg_g * 50) // 100
+        bb = (b * 50 + bg_b * 50) // 100
+        self.grid_sub_color = QColor(br, bg, bb, a)
+        self.update()
+
+    def set_grid_sub_divisions(self, n: int | None) -> None:
+        """Количество промежуточных линий между основными (None — авто)."""
+        self.grid_sub_divisions = max(0, int(n)) if n is not None else None
+        self.update()
+
+    def set_guides(self, guides) -> None:
+        """Установить список направляющих и перерисовать.
+
+        Сохраняем ссылку на переданный список (если это list), чтобы
+        перетаскивание направляющих в холсте синхронизировалось с владельцем
+        списка (например, ImageWindow._guides).
+        """
+        if guides is None:
+            self.guides = []
+        elif isinstance(guides, list):
+            self.guides = guides
+        else:
+            self.guides = list(guides)
+        self.update()
+
+    def add_guide(self, h: bool, pos: float) -> None:
+        from .guides import Guide
+        self.guides.append(Guide(h=h, pos=float(pos)))
+        self.update()
+
+    def remove_guides(self) -> None:
+        self.guides.clear()
+        self.update()
+
+    def _guide_at(self, screen_pos) -> int:
+        if not self.show_guides or not self.guides or not self.document:
+            return -1
+        z = self._zoom
+        if z <= 0:
+            return -1
+        ox = self._pan_offset.x()
+        oy = self._pan_offset.y()
+        left = ox
+        top = oy
+        right = ox + self.document.width * z
+        bottom = oy + self.document.height * z
+        threshold = 5
+        for idx, g in enumerate(self.guides):
+            if g.h:
+                y = oy + g.pos * z
+                if abs(screen_pos.y() - y) <= threshold and left <= screen_pos.x() <= right:
+                    return idx
+            else:
+                x = ox + g.pos * z
+                if abs(screen_pos.x() - x) <= threshold and top <= screen_pos.y() <= bottom:
+                    return idx
+        return -1
+
+    def _move_dragging_guide(self, screen_pos) -> None:
+        idx = self._dragging_guide_idx
+        if idx < 0 or idx >= len(self.guides) or not self.document:
+            return
+        g = self.guides[idx]
+        z = self._zoom
+        ox = self._pan_offset.x()
+        oy = self._pan_offset.y()
+        if g.h:
+            y_img = (screen_pos.y() - oy) / z
+            y_img = max(0.0, min(float(self.document.height), y_img))
+            g.pos = float(y_img)
+        else:
+            x_img = (screen_pos.x() - ox) / z
+            x_img = max(0.0, min(float(self.document.width), x_img))
+            g.pos = float(x_img)
+        self.update()
+        self.guidesChanged.emit()
+
+    def refresh(self, smooth: bool = True) -> None:
+        """Перестроить pixmap из документа и перерисовать.
+
+        smooth=False используется во время мазка: быстрое масштабирование
+        (FastTransformation) вместо сглаженного. Сглаженная перерисовка
+        делается один раз по завершении мазка.
+        """
         if not self.document:
-            self._label.clear()
-            self._label.setFixedSize(1, 1)
             self._pixmap = None
-            self.updateScrollBars()
+            self.update()
             return
         flat = self.document.flattened()
         data = flat.convert("RGBA").tobytes("raw", "RGBA")
@@ -68,75 +227,287 @@ class Canvas(QScrollArea):
                 int(flat.width * self._zoom),
                 int(flat.height * self._zoom),
                 Qt.KeepAspectRatio,
+                Qt.SmoothTransformation if smooth else Qt.FastTransformation,
+            )
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        """Отрисовка pixmap со смещением и выделения."""
+        painter = QPainter(self)
+        # Фон (рабочая область)
+        painter.fillRect(self.rect(), QColor(60, 60, 60))
+        ox = self._pan_offset.x()
+        oy = self._pan_offset.y()
+        # Если тащим слой — рисуем базу (все слои без перемещаемого) + слой поверх
+        if self._moving_layer and self._base_pixmap and self._single_pixmap:
+            painter.drawPixmap(ox, oy, self._base_pixmap)
+            # Активный слой поверх со смещением
+            z = self._zoom
+            layer = self.document.layers[self._drag_layer_idx]
+            sx = int((layer.x + self._drag_ox) * z)
+            sy = int((layer.y + self._drag_oy) * z)
+            painter.drawPixmap(ox + sx, oy + sy, self._single_pixmap)
+        elif self._pixmap:
+            painter.drawPixmap(ox, oy, self._pixmap)
+        # Сетка поверх изображения (как в Photoshop)
+        if self.show_grid and self.document:
+            self._paint_grid(painter)
+        # Направляющие поверх изображения и сетки
+        if self.show_guides and self.document and self.guides:
+            self._paint_guides(painter)
+        # Выделение поверх
+        if self.selection is not None and not self.selection.isNull():
+            self._paint_selection(painter)
+        else:
+            # Превью инструментов без готового выделения (drag, фигура, штамп)
+            self._paint_tool_preview(painter)
+        painter.end()
+
+    def _to_qpixmap(self, pil_image) -> QPixmap:
+        """PIL RGBA -> QPixmap с учётом текущего масштаба."""
+        data = pil_image.convert("RGBA").tobytes("raw", "RGBA")
+        qimg = QImage(data, pil_image.width, pil_image.height, QImage.Format_RGBA8888).copy()
+        pix = QPixmap.fromImage(qimg)
+        if self._zoom != 1.0:
+            pix = pix.scaled(
+                int(pil_image.width * self._zoom),
+                int(pil_image.height * self._zoom),
+                Qt.KeepAspectRatio,
                 Qt.SmoothTransformation,
             )
-        self._label.setPixmap(self._pixmap)
-        self._label.setFixedSize(self._pixmap.size())
-        self._label.adjustSize()
-        self.updateScrollBars()
+        return pix
+
+    def _cache_base_and_layer(self) -> None:
+        """Собрать два pixmap: база (все слои без активного) и только активный слой.
+
+        Вызывается один раз при старте перетаскивания слоя.
+        """
+        from PIL import Image as PILImage
+
+        doc = self.document
+        active = doc.layers[doc.active]
+
+        # База — все слои, кроме активного
+        if len(doc.layers) > 1:
+            saved_visible = active.visible
+            active.visible = False
+            base_img = doc.flattened()
+            active.visible = saved_visible
+        else:
+            base_img = PILImage.new("RGBA", (doc.width, doc.height), (0, 0, 0, 0))
+
+        self._base_pixmap = self._to_qpixmap(base_img)
+
+        # Только активный слой
+        layer_img = active.image.convert("RGBA")
+        if active.opacity < 1.0:
+            alpha = layer_img.getchannel("A").point(lambda a: int(a * active.opacity))
+            layer_img = layer_img.copy()
+            layer_img.putalpha(alpha)
+        self._single_pixmap = self._to_qpixmap(layer_img)
+
+    def _paint_guides(self, painter: QPainter) -> None:
+        """Нарисовать направляющие поверх изображения (синие линии, как в PS)."""
+        if not self.document:
+            return
+        z = self._zoom
+        ox = self._pan_offset.x()
+        oy = self._pan_offset.y()
+        left = ox
+        top = oy
+        right = ox + self.document.width * z
+        bottom = oy + self.document.height * z
+        pen = QPen(self.guides_color, 1.5, Qt.SolidLine)
+        painter.setPen(pen)
+        for g in self.guides:
+            if g.h:
+                y = oy + g.pos * z
+                painter.drawLine(int(left), int(y), int(right), int(y))
+            else:
+                x = ox + g.pos * z
+                painter.drawLine(int(x), int(top), int(x), int(bottom))
+
+    def _paint_grid(self, painter: QPainter) -> None:
+        """Нарисовать сетку поверх изображения (как в Photoshop).
+
+        Сетка жёстко привязана к документу: шаг ``grid_size`` задан в
+        пикселях изображения и не меняется при зуме (линии просто
+        становятся чаще/реже на экране). Линии косметические — всегда 1 px
+        экрана. Основные линии — ``grid_color``, промежуточные —
+        ``grid_sub_color``.
+        """
+        if not self.document or self.grid_size <= 0:
+            return
+        z = self._zoom
+        if z <= 0:
+            return
+        ox = self._pan_offset.x()
+        oy = self._pan_offset.y()
+        left = ox
+        top = oy
+        right = ox + self.document.width * z
+        bottom = oy + self.document.height * z
+
+        step_doc = float(self.grid_size)
+        screen_step = step_doc * z
+        # При сильном отдалении основные линии сливаются — не рисуем.
+        if screen_step < 2.0:
+            return
+
+        subs = self._calc_grid_subs(screen_step)
+        if subs < 1:
+            subs = 1
+        minor_step_doc = step_doc / subs if subs > 1 else step_doc
+
+        painter.setClipRect(int(left), int(top), int(right - left), int(bottom - top))
+
+        # Промежуточные линии (между основными).
+        if subs > 1:
+            pen = QPen(self.grid_sub_color, 1)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            n_minor_x = int(self.document.width / minor_step_doc) + 2
+            for i in range(n_minor_x + 1):
+                if i % subs == 0:
+                    continue
+                x = ox + i * minor_step_doc * z
+                if left <= x <= right:
+                    painter.drawLine(int(x), int(top), int(x), int(bottom))
+            n_minor_y = int(self.document.height / minor_step_doc) + 2
+            for i in range(n_minor_y + 1):
+                if i % subs == 0:
+                    continue
+                y = oy + i * minor_step_doc * z
+                if top <= y <= bottom:
+                    painter.drawLine(int(left), int(y), int(right), int(y))
+
+        # Основные линии.
+        pen = QPen(self.grid_color, 1)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        n_major_x = int(self.document.width / step_doc) + 2
+        for i in range(n_major_x + 1):
+            x = ox + i * step_doc * z
+            if left <= x <= right:
+                painter.drawLine(int(x), int(top), int(x), int(bottom))
+        n_major_y = int(self.document.height / step_doc) + 2
+        for i in range(n_major_y + 1):
+            y = oy + i * step_doc * z
+            if top <= y <= bottom:
+                painter.drawLine(int(left), int(y), int(right), int(y))
+
+        painter.setClipping(False)
+
+    def _calc_grid_subs(self, gs: float) -> int:
+        """Авто-число промежуточных линий: ~12 px на под-линию, 1..9."""
+        if self.grid_sub_divisions is not None:
+            return max(0, min(9, self.grid_sub_divisions))
+        if gs <= 12:
+            return 0
+        return max(1, min(9, int(gs // 12)))
 
     def _fit_to_view(self) -> None:
         """Подогнать масштаб под размер виджета."""
         if not self.document:
             return
-        vw = self.viewport().width()
-        vh = self.viewport().height()
+        vw = self.width()
+        vh = self.height()
         iw = self.document.width
         ih = self.document.height
         if iw <= 0 or ih <= 0:
             return
         if vw <= 1 or vh <= 1:
-            # Виджет ещё не получил размер — показываем 1:1 и повторим позже.
             self._zoom = 1.0
             self.refresh()
             QTimer.singleShot(0, self._fit_to_view)
             return
         z = min(vw / iw, vh / ih)
         self._zoom = max(0.1, min(8.0, z))
+        self._pan_offset = QPoint(0, 0)
         self.refresh()
-        self.updateScrollBars()
+        self.viewChanged.emit()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         if self.document and self._pixmap is None:
             self._fit_to_view()
+        else:
+            self.update()
+
     def set_zoom(self, z: float) -> None:
         self._zoom = max(0.1, min(8.0, z))
+        self._pan_offset = QPoint(0, 0)
         self.refresh()
-
-    def updateScrollBars(self) -> None:
-        """Обновить размер скроллбаров под pixmap."""
-        if self._pixmap:
-            self.horizontalScrollBar().setRange(0, max(0, self._pixmap.width() - self.viewport().width()))
-            self.verticalScrollBar().setRange(0, max(0, self._pixmap.height() - self.viewport().height()))
-        else:
-            self.horizontalScrollBar().setRange(0, 0)
-            self.verticalScrollBar().setRange(0, 0)
+        self.viewChanged.emit()
 
     def set_tool(self, tool: str) -> None:
         self.tool = tool
-        if tool in ("brush", "eraser"):
+        # Сброс временных данных предыдущего инструмента
+        self._lasso_points = []
+        self._poly_points = []
+        self._pen_points = []
+        self._gradient_p1 = None
+        self._gradient_preview_pos = None
+        self._clone_source = None
+        self._shape_start = None
+        self._shape_end = None
+        self._selecting = False
+        self._sel_start = None
+        self._sel_end = None
+        self._sel_moved = False
+        self._sel_press_screen = None
+        if tool in ("brush", "eraser", "heal", "clone", "blur", "pen", "shape",
+                    "select_rect", "select_ellipse", "select_lasso",
+                    "select_poly_lasso", "select_magic_wand",
+                    "paint_bucket", "gradient"):
             self.setCursor(Qt.CrossCursor)
         elif tool == "picker":
             self.setCursor(Qt.WhatsThisCursor)
         elif tool == "hand":
             self.setCursor(Qt.OpenHandCursor)
+        elif tool == "zoom":
+            self.setCursor(Qt.PointingHandCursor)
+        elif tool == "text":
+            self.setCursor(Qt.IBeamCursor)
         else:
             self.setCursor(Qt.ArrowCursor)
+        self.update()
         self.toolChanged.emit(tool)
 
     def _to_image_pos(self, pos: QPoint) -> QPoint:
-        """Координаты клика -> координаты изображения (с учётом масштаба)."""
-        lbl_pos = self._label.mapFrom(self, pos)
-        if self._zoom <= 0:
-            return lbl_pos
-        return QPoint(int(lbl_pos.x() / self._zoom), int(lbl_pos.y() / self._zoom))
+        """Координаты клика -> координаты изображения (с учётом масштаба и смещения)."""
+        img_x = int((pos.x() - self._pan_offset.x()) / self._zoom) if self._zoom > 0 else 0
+        img_y = int((pos.y() - self._pan_offset.y()) / self._zoom) if self._zoom > 0 else 0
+        return QPoint(img_x, img_y)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if not self.document:
             super().mousePressEvent(event)
             return
-        pos = self._to_image_pos(event.position().toPoint())
+        screen_pos = event.position().toPoint()
+        pos = self._to_image_pos(screen_pos)
+        # Перетаскивание направляющей мышью (как в Photoshop): имеет приоритет
+        # над инструментами, если курсор попал по линии направляющей.
+        guide_idx = -1
+        if self.show_guides and not (event.modifiers() & Qt.ControlModifier):
+            guide_idx = self._guide_at(screen_pos)
+        if guide_idx >= 0:
+            self._dragging_guide_idx = guide_idx
+            g = self.guides[guide_idx]
+            self.setCursor(Qt.SizeVerCursor if g.h else Qt.SizeHorCursor)
+            event.accept()
+            return
+        # Ctrl+drag — перемещение активного слоя (любой инструмент, кроме кисти/ластика)
+        if event.modifiers() & Qt.ControlModifier and self.tool not in ("brush", "eraser"):
+            self._moving_layer = True
+            self._move_start_doc = pos
+            self._drag_ox = 0
+            self._drag_oy = 0
+            self._drag_layer_idx = self.document.active
+            # Кешируем базу (все слои, кроме активного) — один раз при старте
+            self._cache_base_and_layer()
+            self.setCursor(Qt.ClosedHandCursor)
+            return
         if self.tool == "hand":
             self._panning = True
             self._pan_start = event.position().toPoint()
@@ -145,34 +516,120 @@ class Canvas(QScrollArea):
         if self.tool == "picker":
             self._pick_color(pos)
             return
-        if self.tool == "select":
+        if self.tool in ("select", "select_rect"):
             self._selecting = True
             self._sel_moved = False
             self._sel_press_screen = event.position().toPoint()
             self._sel_start = pos
             self._sel_end = pos
             self.selection = None
-            self._draw_selection()
+            self.update()
+            return
+        if self.tool == "select_ellipse":
+            self._selecting = True
+            self._sel_moved = False
+            self._sel_press_screen = event.position().toPoint()
+            self._sel_start = pos
+            self._sel_end = pos
+            self.selection = None
+            self.update()
+            return
+        if self.tool == "select_lasso":
+            self._lasso_points = [pos]
+            self.update()
+            return
+        if self.tool == "select_poly_lasso":
+            # Каждый клик добавляет вершину; клик рядом с первой — замыкает
+            if self._poly_points:
+                first = self._poly_points[0]
+                if abs(pos.x() - first.x()) < 6 and abs(pos.y() - first.y()) < 6 and len(self._poly_points) >= 3:
+                    # Замыкаем
+                    self._finish_poly_lasso()
+                    return
+            self._poly_points.append(pos)
+            self.update()
+            return
+        if self.tool == "select_magic_wand":
+            self._magic_wand_select(pos)
             return
         if self.tool in ("brush", "eraser"):
             self._drawing = True
             self._last = pos
             self._paint(pos, pos)
             return
+        if self.tool == "paint_bucket":
+            self._flood_fill(pos)
+            return
+        if self.tool == "pen":
+            self._pen_points = [pos]
+            self.update()
+            return
+        if self.tool == "shape":
+            # Первая точка — старт фигуры; вторая (drag) — размер
+            self._shape_start = pos
+            self._shape_end = pos
+            self.update()
+            return
+        if self.tool == "text":
+            self._insert_text(pos)
+            return
+        if self.tool == "gradient":
+            if event.modifiers() & Qt.AltModifier:
+                self._gradient_p1 = pos
+            else:
+                if self._gradient_p1 is None:
+                    self._gradient_p1 = pos
+                else:
+                    self._apply_gradient(self._gradient_p1, pos)
+                    self._gradient_p1 = None
+            self.update()
+            return
+        if self.tool == "blur":
+            self._drawing = True
+            self._last = pos
+            self._blur_paint(pos, pos)
+            return
+        if self.tool in ("clone", "heal"):
+            if event.modifiers() & Qt.AltModifier:
+                # Определяем источник штампа
+                self._clone_source = pos
+                self.update()
+            else:
+                # Штампуем от источника к текущей позиции
+                if self._clone_source is not None:
+                    self._clone_stamp(self._clone_source, pos, heal=(self.tool == "heal"))
+                else:
+                    self._clone_stamp(pos + QPoint(4, 4), pos, heal=(self.tool == "heal"))
+            return
+        if self.tool == "zoom":
+            # Клик — зум к точке (в сторону увеличения)
+            self.zoom_in()
+            return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._dragging_guide_idx >= 0:
+            self._move_dragging_guide(event.position().toPoint())
+            return
+        if self._moving_layer and self._move_start_doc is not None:
+            pos = self._to_image_pos(event.position().toPoint())
+            self._drag_ox = pos.x() - self._move_start_doc.x()
+            self._drag_oy = pos.y() - self._move_start_doc.y()
+            self.update()
+            return
         if self._panning and self._pan_start is not None:
             delta = event.position().toPoint() - self._pan_start
-            h = self.horizontalScrollBar()
-            v = self.verticalScrollBar()
-            h.setValue(h.value() - delta.x())
-            v.setValue(v.value() - delta.y())
+            self._pan_offset += delta
             self._pan_start = event.position().toPoint()
+            self.update()
+            self.viewChanged.emit()
             return
         pos = self._to_image_pos(event.position().toPoint())
         if self._drawing and self._last is not None:
-            self._paint(self._last, pos)
+            if self.tool == "blur":
+                self._blur_paint(self._last, pos)
+            else:
+                self._paint(self._last, pos)
             self._last = pos
             return
         if getattr(self, "_selecting", False):
@@ -182,15 +639,67 @@ class Canvas(QScrollArea):
                     abs(delta.x()) < SELECT_MIN_DRAG_PX
                     and abs(delta.y()) < SELECT_MIN_DRAG_PX
                 ):
-                    # Курсор ещё не сдвинулся достаточно — не начинаем выделение.
                     return
                 self._sel_moved = True
             self._sel_end = pos
             self._draw_selection()
             return
+        if self.tool == "select_lasso" and self._lasso_points:
+            last = self._lasso_points[-1]
+            if (pos.x() - last.x()) ** 2 + (pos.y() - last.y()) ** 2 >= 4:
+                self._lasso_points.append(pos)
+                self.update()
+            return
+        if self.tool == "select_poly_lasso" and self._poly_points:
+            # Движение только обновляет предпросмотр; точки добавляются по клику
+            self.update()
+            return
+        if self.tool == "pen" and self._pen_points:
+            last = self._pen_points[-1]
+            if (pos.x() - last.x()) ** 2 + (pos.y() - last.y()) ** 2 >= 4:
+                self._pen_points.append(pos)
+                self.update()
+            return
+        if self.tool == "shape" and getattr(self, "_shape_start", None) is not None:
+            self._shape_end = pos
+            self.update()
+            return
+        if self.tool == "gradient" and self._gradient_p1 is not None:
+            self._gradient_preview_pos = pos
+            self.update()
+            return
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if self._dragging_guide_idx >= 0:
+            idx = self._dragging_guide_idx
+            # Если направляющую отпустили вне холста — удаляем (как в Photoshop:
+            # перетаскивание обратно на линейку снимает направляющую).
+            release_pos = event.position().toPoint()
+            if not self.rect().contains(release_pos) and 0 <= idx < len(self.guides):
+                del self.guides[idx]
+            self._dragging_guide_idx = -1
+            self.setCursor(Qt.OpenHandCursor if self.tool == "hand" else Qt.ArrowCursor)
+            self.update()
+            self.guidesChanged.emit()
+            return
+        if self._moving_layer:
+            # Фиксируем итоговую позицию слоя
+            if self._drag_ox != 0 or self._drag_oy != 0:
+                layer = self.document.layers[self._drag_layer_idx]
+                layer.x += self._drag_ox
+                layer.y += self._drag_oy
+            self._moving_layer = False
+            self._move_start_doc = None
+            self._drag_ox = 0
+            self._drag_oy = 0
+            self._drag_layer_idx = -1
+            self._base_pixmap = None
+            self._single_pixmap = None
+            self.setCursor(Qt.OpenHandCursor if self.tool == "hand" else Qt.ArrowCursor)
+            self.refresh()
+            self.layerMoved.emit()
+            return
         if self._panning:
             self._panning = False
             self._pan_start = None
@@ -199,10 +708,22 @@ class Canvas(QScrollArea):
         if self._drawing:
             self._drawing = False
             self._last = None
+            # Финальная сглаженная перерисовка после серии быстрых мазков.
+            self.refresh()
             return
         if getattr(self, "_selecting", False):
             self._selecting = False
             self._sel_press_screen = None
+            if self.tool == "select_ellipse":
+                # Эллиптическое выделение
+                rect = self._ellipse_select_rect()
+                if rect is not None:
+                    path = QPainterPath()
+                    path.addEllipse(QRectF(rect))
+                    self.selection = QRect(rect.normalized())
+                    self.selection_path = path
+                    self.update()
+                    return
             rect: QRect | None = None
             if (
                 self._sel_moved
@@ -219,7 +740,30 @@ class Canvas(QScrollArea):
                     rect = None
             self._sel_moved = False
             self.selection = rect
-            self._draw_selection()
+            self.selection_path = None
+            self.update()
+            return
+        if self.tool == "select_lasso":
+            self._finish_lasso()
+            return
+        if self.tool == "select_poly_lasso":
+            # Отпускание — если точек >= 3, замыкаем; иначе ждём
+            if len(self._poly_points) >= 3:
+                self._finish_poly_lasso()
+            return
+        if self.tool == "pen":
+            self._finish_pen()
+            return
+        if self.tool == "shape":
+            self._finish_shape()
+            return
+        if self.tool in ("clone", "heal"):
+            # Клик без Alt — уже обработан в press; здесь только сброс состояния
+            if not (event.modifiers() & Qt.AltModifier):
+                pass
+            return
+        if self.tool == "zoom":
+            # Отпускание — ничего
             return
         super().mouseReleaseEvent(event)
 
@@ -231,49 +775,88 @@ class Canvas(QScrollArea):
         return rect.normalized().intersected(bounds)
 
     def _draw_selection(self) -> None:
-        """Отрисовка затемнения вне выделения и пунктирной рамки."""
+        """Обновить отображение выделения и превью инструментов."""
         if not self.document:
             return
-        self.refresh()
-        if not getattr(self, "_selecting", False) and not getattr(self, "selection", None):
+        self.update()
+
+    def _paint_selection(self, painter: QPainter) -> None:
+        """Нарисовать затемнение и рамку выделения (QRect или QPainterPath)."""
+        if not self.document:
             return
-        rect = getattr(self, "selection", None)
-        if getattr(self, "_selecting", False):
-            if self._sel_start is None or self._sel_end is None:
-                return
-            x0, x1 = sorted((self._sel_start.x(), self._sel_end.x()))
-            y0, y1 = sorted((self._sel_start.y(), self._sel_end.y()))
-            rect = self._clamp_rect(QRect(x0, y0, x1 - x0, y1 - y0))
-        if rect is None or rect.isNull():
-            return
-        painter = QPainter(self._pixmap)
         z = self._zoom
+        ox = self._pan_offset.x()
+        oy = self._pan_offset.y()
+        # Обычное выделение: QRect (прямоугольник) или QPainterPath (эллипс/lasso)
+        if self.selection_path is not None:
+            painter.setPen(QPen(QColor(0, 200, 255), 2, Qt.DashLine))
+            # Путь хранится в координатах документа -> масштабируем на экран
+            transform = QTransform()
+            transform.translate(ox, oy)
+            transform.scale(z, z)
+            painter.drawPath(transform.map(self.selection_path))
+            return
+        if self.selection is None or self.selection.isNull():
+            return
+        r = self.selection
         sel = QRect(
-            int(rect.x() * z),
-            int(rect.y() * z),
-            int(rect.width() * z),
-            int(rect.height() * z),
+            int(r.x() * z + ox),
+            int(r.y() * z + oy),
+            int(r.width() * z),
+            int(r.height() * z),
         )
-        # затемнение вне выделения
+        vw = self.width()
+        vh = self.height()
         overlay = QColor(0, 0, 0, 110)
-        painter.fillRect(QRect(0, 0, self._pixmap.width(), sel.y()), overlay)
+        painter.fillRect(QRect(0, 0, vw, sel.y()), overlay)
         painter.fillRect(QRect(0, sel.y(), sel.x(), sel.height()), overlay)
         painter.fillRect(
-            QRect(sel.right() + 1, sel.y(),
-                  self._pixmap.width() - sel.right() - 1, sel.height()),
+            QRect(sel.right() + 1, sel.y(), vw - sel.right() - 1, sel.height()),
             overlay,
         )
         painter.fillRect(
-            QRect(0, sel.bottom() + 1, self._pixmap.width(),
-                  self._pixmap.height() - sel.bottom() - 1),
+            QRect(0, sel.bottom() + 1, vw, vh - sel.bottom() - 1),
             overlay,
         )
-        # пунктирная рамка
         pen = QPen(QColor(0, 200, 255), 2, Qt.DashLine)
         painter.setPen(pen)
         painter.drawRect(sel)
-        painter.end()
-        self._label.setPixmap(self._pixmap)
+
+    def _paint_tool_preview(self, painter: QPainter) -> None:
+        """Превью инструментов, пока нет готового выделения (в координатах экрана)."""
+        z = self._zoom
+        ox = self._pan_offset.x()
+        oy = self._pan_offset.y()
+
+        def to_screen(p: QPoint) -> QPoint:
+            return QPoint(int(p.x() * z + ox), int(p.y() * z + oy))
+
+        cyan = QPen(QColor(0, 200, 255), 1.5, Qt.DashLine)
+        # Рамка эллипса / прямоугольника в процессе перетаскивания
+        if getattr(self, "_selecting", False) and self._sel_start is not None and self._sel_end is not None:
+            painter.setPen(cyan)
+            r = QRect(to_screen(self._sel_start), to_screen(self._sel_end)).normalized()
+            if self.tool == "select_ellipse":
+                painter.drawEllipse(r)
+            else:
+                painter.drawRect(r)
+            return
+        # Фигура в процессе перетаскивания
+        if self.tool == "shape" and self._shape_start is not None and self._shape_end is not None:
+            painter.setPen(QPen(self.brush_color, 1.5, Qt.DashLine))
+            s = to_screen(self._shape_start)
+            e = to_screen(self._shape_end)
+            if abs(e.x() - s.x()) > 2 and abs(e.y() - s.y()) > 2:
+                painter.drawRect(QRect(s, e).normalized())
+            else:
+                painter.drawLine(s, e)
+            return
+        # Источник штампа / heal
+        if self.tool in ("clone", "heal") and self._clone_source is not None:
+            painter.setPen(QPen(QColor(255, 255, 0), 1.5))
+            c = to_screen(self._clone_source)
+            painter.drawLine(c.x() - 6, c.y(), c.x() + 6, c.y())
+            painter.drawLine(c.x(), c.y() - 6, c.x(), c.y() + 6)
 
     def crop_to_selection(self) -> bool:
         """Обрезка документа по границам выделения."""
@@ -284,19 +867,35 @@ class Canvas(QScrollArea):
             return False
         self.document.crop(r)
         self.selection = None
+        self.selection_path = None
         self._selecting = False
+        self._pan_offset = QPoint(0, 0)
         self.refresh()
         return True
 
     def clear_selection(self) -> None:
         self.selection = None
-        self._draw_selection()
+        self.selection_path = None
+        self._selecting = False
+        self._lasso_points = []
+        self._poly_points = []
+        self._pen_points = []
+        self._gradient_p1 = None
+        self.update()
 
     def _paint(self, p0: QPoint, p1: QPoint) -> None:
-        """Рисование линии на активном слое (через QImage, без QPainter на PIL)."""
+        """Рисование линии на активном слое (через QImage, без QPainter на PIL).
+
+        Координаты p0, p1 — в системе документа (absolute). Слой может быть
+        сдвинут на (layer.x, layer.y), поэтому перед рисованием вычитаем
+        смещение слоя, иначе мазок «уплывёт» относительно курсора.
+        """
         if not self.document:
             return
         layer = self.document.layers[self.document.active]
+        # Пересчитываем координаты в систему слоя
+        p0 = QPoint(p0.x() - layer.x, p0.y() - layer.y)
+        p1 = QPoint(p1.x() - layer.x, p1.y() - layer.y)
         img = layer.image.convert("RGBA")
         qimg = QImage(
             img.tobytes("raw", "RGBA"), img.width, img.height, QImage.Format_RGBA8888
@@ -315,7 +914,285 @@ class Canvas(QScrollArea):
         layer.image = PILImage.frombytes(
             "RGBA", (qimg.width(), qimg.height()), bytes(ptr)
         )
+        # Во время мазка не сглаживаем масштаб: это заметно ускоряет перерисовку.
+        self.refresh(smooth=not self._drawing)
+
+    def _ellipse_select_rect(self) -> QRect | None:
+        """Прямоугольник, вписывающий эллипс выделения."""
+        if self._sel_start is None or self._sel_end is None:
+            return None
+        x0, x1 = sorted((self._sel_start.x(), self._sel_end.x()))
+        y0, y1 = sorted((self._sel_start.y(), self._sel_end.y()))
+        return self._clamp_rect(QRect(x0, y0, x1 - x0, y1 - y0))
+
+    def _finish_lasso(self) -> None:
+        """Завершить свободное лассо: собрать контур в QPainterPath."""
+        if len(self._lasso_points) < 3:
+            self._lasso_points = []
+            self.update()
+            return
+        path = QPainterPath()
+        path.moveTo(self._lasso_points[0])
+        for p in self._lasso_points[1:]:
+            path.lineTo(p)
+        path.closeSubpath()
+        self.selection_path = path
+        self.selection = path.boundingRect().toRect()
+        self._lasso_points = []
+        self.update()
+
+    def _finish_poly_lasso(self, pos: QPoint | None = None) -> None:
+        """Завершить полигональное лассо: замкнуть контур и выстроить path."""
+        pts = self._poly_points
+        if pos is not None and pos not in pts:
+            pts = pts + [pos]
+        if len(pts) < 3:
+            self._poly_points = []
+            self.update()
+            return
+        path = QPainterPath()
+        path.moveTo(pts[0])
+        for p in pts[1:]:
+            path.lineTo(p)
+        path.closeSubpath()
+        self.selection_path = path
+        self.selection = path.boundingRect().toRect()
+        self._poly_points = []
+        self.update()
+
+    def _magic_wand_select(self, pos: QPoint) -> None:
+        """Магическая палочка: flood-fill по толу от пикселя под курсором."""
+        if not self.document:
+            return
+        flat = self.document.flattened().convert("RGBA")
+        if not (0 <= pos.x() < flat.width and 0 <= pos.y() < flat.height):
+            return
+        r, g, b, a = flat.getpixel((pos.x(), pos.y()))
+        mask = self._flood_mask(flat, pos.x(), pos.y(), r, g, b, a, MAGIC_TOLERANCE_DEFAULT)
+        # Сохраняем как path + bounding rect
+        if mask is None or mask.size == (0, 0):
+            return
+        # Для crop_to_selection оставляем QRect bounding box;
+        # в дальнейшем можно заменить на маскирование
+        self.selection = QRect(0, 0, mask.size[0], mask.size[1])
+        self.selection_path = None
+        # Сохраняем маску для операций (clear, crop)
+        self._selection_mask = mask
+        self.update()
+
+    @staticmethod
+    def _flood_mask(img, sx, sy, r, g, b, a, tol):
+        """Flood-fill mask (PIL) от точки (sx, sy) с порогом tol на канал.
+
+        Обход в ширину выполняется волнами на numpy: на каждой итерации
+        маска расширяется на всех ещё не помеченных соседей сразу, вместо
+        поштучного перебора пикселей в Python-очереди. Это на порядки
+        быстрее на больших областях.
+        """
+        import numpy as np
+
+        w, h = img.size
+        if sx < 0 or sy < 0 or sx >= w or sy >= h:
+            return None
+        arr = np.asarray(img.convert("RGBA"), dtype=np.int16)
+        # Пиксели, попадающие в допуск по каждому каналу.
+        near = (
+            (np.abs(arr[:, :, 0] - r) <= tol)
+            & (np.abs(arr[:, :, 1] - g) <= tol)
+            & (np.abs(arr[:, :, 2] - b) <= tol)
+            & (np.abs(arr[:, :, 3] - a) <= tol)
+        )
+        if not near[sy, sx]:
+            near[sy, sx] = True
+        mask = np.zeros((h, w), dtype=bool)
+        mask[sy, sx] = True
+        while True:
+            grown = mask.copy()
+            # Расширяем на 4 соседа (сдвиги) и оставляем только попадающие в допуск.
+            grown[1:, :] |= mask[:-1, :]
+            grown[:-1, :] |= mask[1:, :]
+            grown[:, 1:] |= mask[:, :-1]
+            grown[:, :-1] |= mask[:, 1:]
+            grown &= near
+            if np.array_equal(grown, mask):
+                break
+            mask = grown
+        data = (mask.astype(np.uint8) * 255).tobytes()
+        return PILImage.frombytes("L", (w, h), data)
+
+    def _flood_fill(self, pos: QPoint) -> None:
+        """Заливка цветом кисти (paint_bucket) на активном слое."""
+        if not self.document:
+            return
+        layer = self.document.layers[self.document.active]
+        img = layer.image.convert("RGBA")
+        lx, ly = pos.x() - layer.x, pos.y() - layer.y
+        if not (0 <= lx < img.width and 0 <= ly < img.height):
+            return
+        cr, cg, cb, ca = img.getpixel((lx, ly))
+        mask = self._flood_mask(img, lx, ly, cr, cg, cb, ca, MAGIC_TOLERANCE_DEFAULT)
+        if mask is None:
+            return
+        color = self.brush_color
+        fill = PILImage.new("RGBA", img.size, (color.red(), color.green(), color.blue(), 255))
+        img = img.copy()
+        img.paste(fill, (0, 0), mask)
+        layer.image = img
         self.refresh()
+
+    def _finish_pen(self) -> None:
+        """Рисование контура пером на активном слое (полилиния)."""
+        if len(self._pen_points) < 2:
+            self._pen_points = []
+            return
+        if not self.document:
+            self._pen_points = []
+            return
+        layer = self.document.layers[self.document.active]
+        img = layer.image.convert("RGBA")
+        qimg = QImage(img.tobytes("raw", "RGBA"), img.width, img.height, QImage.Format_RGBA8888).copy()
+        painter = QPainter(qimg)
+        pen = QPen(self.brush_color, self.brush_size, Qt.SolidLine, Qt.RoundCap)
+        painter.setPen(pen)
+        prev = QPoint(self._pen_points[0].x() - layer.x, self._pen_points[0].y() - layer.y)
+        for p in self._pen_points[1:]:
+            cur = QPoint(p.x() - layer.x, p.y() - layer.y)
+            painter.drawLine(prev, cur)
+            prev = cur
+        painter.end()
+        layer.image = PILImage.frombytes("RGBA", (qimg.width(), qimg.height()), bytes(qimg.constBits()))
+        self._pen_points = []
+        self.refresh()
+
+    def _finish_shape(self) -> None:
+        """Рисование фигуры (прямоугольник/линия) на активном слое."""
+        start = getattr(self, "_shape_start", None)
+        end = getattr(self, "_shape_end", None)
+        if start is None or end is None or not self.document:
+            return
+        layer = self.document.layers[self.document.active]
+        img = layer.image.convert("RGBA")
+        qimg = QImage(img.tobytes("raw", "RGBA"), img.width, img.height, QImage.Format_RGBA8888).copy()
+        painter = QPainter(qimg)
+        pen = QPen(self.brush_color, self.brush_size, Qt.SolidLine)
+        painter.setPen(pen)
+        s = QPoint(start.x() - layer.x, start.y() - layer.y)
+        e = QPoint(end.x() - layer.x, end.y() - layer.y)
+        if abs(e.x() - s.x()) > 2 and abs(e.y() - s.y()) > 2:
+            # Прямоугольник (открытый контур)
+            rect = QRect(s, e).normalized()
+            painter.drawRect(rect)
+        else:
+            painter.drawLine(s, e)
+        painter.end()
+        layer.image = PILImage.frombytes("RGBA", (qimg.width(), qimg.height()), bytes(qimg.constBits()))
+        self.refresh()
+
+    def _insert_text(self, pos: QPoint) -> None:
+        """Вставить текст как новый слой."""
+        if not self.document:
+            return
+        text, ok = QInputDialog.getText(self, "Текст", "Введите текст:")
+        if not ok or not text:
+            return
+        from PIL import ImageDraw, ImageFont
+
+        layer = self.document.layers[self.document.active]
+        base = layer.image.convert("RGBA")
+        draw = ImageDraw.Draw(base)
+        try:
+            font = ImageFont.truetype("DejaVuSans.ttf", 24)
+        except Exception:
+            font = ImageFont.load_default()
+        x = max(0, pos.x() - layer.x)
+        y = max(0, pos.y() - layer.y)
+        color = (self.brush_color.red(), self.brush_color.green(), self.brush_color.blue(), 255)
+        draw.text((x, y), text, font=font, fill=color)
+        layer.image = base
+        self.refresh()
+
+    def _apply_gradient(self, p1: QPoint, p2: QPoint) -> None:
+        """Линейный градиент от цвета кисти к прозрачному между двумя точками."""
+        if not self.document:
+            return
+        layer = self.document.layers[self.document.active]
+        base = layer.image.convert("RGBA")
+        w, h = base.size
+        x0 = max(0, min(w - 1, p1.x() - layer.x))
+        y0 = max(0, min(h - 1, p1.y() - layer.y))
+        x1 = max(0, min(w - 1, p2.x() - layer.x))
+        y1 = max(0, min(h - 1, p2.y() - layer.y))
+        # Строим градиент поворотной линией (линейный)
+        import math
+
+        dx = x1 - x0
+        dy = y1 - y0
+        length = math.hypot(dx, dy)
+        if length < 1:
+            return
+        # Создаём 1D градиент от кисти до прозрачного
+        grad_w = int(length) + 1
+        grad = PILImage.new("RGBA", (grad_w, 1))
+        cr, cg, cb, ca = self.brush_color.red(), self.brush_color.green(), self.brush_color.blue(), 255
+        for i in range(grad_w):
+            t = i / max(1, grad_w - 1)
+            r = int(cr * (1 - t))
+            g = int(cg * (1 - t))
+            b = int(cb * (1 - t))
+            a = int(ca * (1 - t))
+            grad.putpixel((i, 0), (r, g, b, a))
+        # Поворачиваем градиент под угол линии
+        angle = math.degrees(math.atan2(dy, dx))
+        rotated = grad.rotate(angle, expand=True, resample=PILImage.BICUBIC)
+        # Центрируем на середине p1-p2
+        rw, rh = rotated.size
+        offx = x0 + dx // 2 - rw // 2
+        offy = y0 + dy // 2 - rh // 2
+        base.alpha_composite(rotated, (offx, offy))
+        layer.image = base
+        self.refresh()
+
+    def _clone_stamp(self, src: QPoint, dst: QPoint, heal: bool = False) -> None:
+        """Штамповка: копируем патч из src в dst на активном слое."""
+        if not self.document:
+            return
+        layer = self.document.layers[self.document.active]
+        img = layer.image.convert("RGBA")
+        r = max(4, self.brush_size)
+        sx0, sy0 = src.x() - layer.x - r, src.y() - layer.y - r
+        dx0, dy0 = dst.x() - layer.x - r, dst.y() - layer.y - r
+        # Патч — квадрат 2r x 2r
+        patch = img.crop((sx0, sy0, sx0 + 2 * r, sy0 + 2 * r))
+        if heal:
+            # Лёгкое сглаживание краёв
+            from PIL import ImageFilter
+
+            patch = patch.filter(ImageFilter.GaussianBlur(radius=1))
+        img.paste(patch, (dx0, dy0), patch)
+        layer.image = img
+        self.refresh()
+
+    def _blur_paint(self, p0: QPoint, p1: QPoint) -> None:
+        """Размытие области на активном слое (инструмент blur)."""
+        if not self.document:
+            return
+        from PIL import ImageFilter
+
+        layer = self.document.layers[self.document.active]
+        img = layer.image.convert("RGBA")
+        lx0 = max(0, p0.x() - layer.x - self.brush_size)
+        ly0 = max(0, p0.y() - layer.y - self.brush_size)
+        lx1 = min(img.width, p1.x() - layer.x + self.brush_size)
+        ly1 = min(img.height, p1.y() - layer.y + self.brush_size)
+        if lx1 <= lx0 or ly1 <= ly0:
+            return
+        region = img.crop((lx0, ly0, lx1, ly1)).filter(
+            ImageFilter.GaussianBlur(radius=max(1, self.brush_size // 4))
+        )
+        img.paste(region, (lx0, ly0), region)
+        layer.image = img
+        self.refresh(smooth=not self._drawing)
+
     def _pick_color(self, pos: QPoint) -> None:
         if not self.document:
             return
@@ -323,6 +1200,26 @@ class Canvas(QScrollArea):
         if 0 <= pos.x() < img.width and 0 <= pos.y() < img.height:
             r, g, b = img.getpixel((pos.x(), pos.y()))[:3]
             self.brush_color = QColor(r, g, b)
+
+    def zoom_in(self) -> None:
+        """Увеличить масштаб документа."""
+        self.set_zoom(self._zoom * 1.1)
+
+    def zoom_out(self) -> None:
+        """Уменьшить масштаб документа."""
+        self.set_zoom(self._zoom / 1.1)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.modifiers() & Qt.ControlModifier:
+            if event.key() in (Qt.Key_Plus, Qt.Key_Equal):
+                self.zoom_in()
+                event.accept()
+                return
+            if event.key() in (Qt.Key_Minus, Qt.Key_Underscore):
+                self.zoom_out()
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def wheelEvent(self, event) -> None:  # noqa: N802
         if event.modifiers() & Qt.ControlModifier:
@@ -336,4 +1233,7 @@ class Canvas(QScrollArea):
         menu = QMenu(self)
         menu.addAction("Сбросить кисть", lambda: setattr(self, "brush_size", 8))
         menu.addAction("Масштаб 100%", lambda: self.set_zoom(1.0))
+        menu.addSeparator()
+        if self.context_menu_builder is not None:
+            self.context_menu_builder(menu)
         menu.exec(event.globalPos())

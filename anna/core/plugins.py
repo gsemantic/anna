@@ -46,7 +46,12 @@ class PluginRegistry:
         self._plugins: dict[str, Plugin] = {}
 
     def discover(self) -> list[str]:
-        return ["anna.plugins.builtin"]
+        """Имена модулей с точкой расширения PLUGIN.
+
+        Демонстрационный плагин удалён: по умолчанию плагинов нет.
+        Чтобы добавить свой, положите модуль в anna/plugins и верните его имя здесь.
+        """
+        return []
 
     def load_all(self, ctx: PluginContext) -> None:
         for module_name in self.discover():

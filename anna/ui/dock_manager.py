@@ -107,7 +107,13 @@ class DockManager:
 
     # --- сохранение/загрузка ---
     def save_state(self) -> dict:
-        return {k: w.to_dict() for k, w in self.windows.items()}
+        # Окна документов (doc_*) живут только в текущей сессии: их
+        # документы не восстанавливаются, поэтому в профиль не пишем.
+        return {
+            k: w.to_dict()
+            for k, w in self.windows.items()
+            if not k.startswith("doc_")
+        }
 
     def load_state(self, data: dict) -> None:
         for key, win in self.windows.items():
