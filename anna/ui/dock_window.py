@@ -7,8 +7,8 @@ from PySide6.QtWidgets import (
     QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
+    QMdiSubWindow,
     QPushButton,
-    QVBoxLayout,
     QWidget,
 )
 
@@ -44,8 +44,8 @@ class _ResizeGrip(QWidget):
         self._start_rect = None
 
 
-class DockWindow(QWidget):
-    """Плавающее дочернее окно, вложенное в рабочую область."""
+class DockWindow(QMdiSubWindow):
+    """Плавающее дочернее окно внутри QMdiArea (рабочей области)."""
 
     TITLE_H = 32
     MIN_W = 260
@@ -62,8 +62,6 @@ class DockWindow(QWidget):
         self._resize_mode: str | None = None
         self._resize_start: QPoint | None = None
         self._resize_rect: QRect | None = None
-        self._minimized = False
-        self._pre_min_h = self.MIN_H
         self._user_visible = True
         self._cursor_saved: dict[QWidget, object] = {}
         self._cursor_tracked: set[QWidget] = set()
@@ -114,7 +112,9 @@ class DockWindow(QWidget):
         self._body_effect.setOpacity(0.92)
         self.body.setGraphicsEffect(self._body_effect)
 
-        lay = QVBoxLayout(self)
+        # QMdiSubWindow уже имеет собственный layout (с нулевыми полями) —
+        # используем его, чтобы не плодить вложенные контейнеры.
+        lay = self.layout()
         # Поля равны зоне захвата: границы окна не перекрыты дочерними
         # виджетами, поэтому курсор изменения размера виден и работает.
         lay.setContentsMargins(self.BORDER, self.BORDER, self.BORDER, self.BORDER)
@@ -150,6 +150,13 @@ class DockWindow(QWidget):
         clamped = self._clamp_rect(self.geometry())
         if clamped != self.geometry():
             self.setGeometry(clamped)
+
+    def _activate(self) -> None:
+        """Сделать окно активным в MDI-области (и поднять его)."""
+        area = self.mdiArea()
+        if area is not None:
+            area.setActiveSubWindow(self)
+        self.raise_()
 
     # --- масштабирование: уголок всегда в правом нижнем углу ---
     def resizeEvent(self, event) -> None:  # noqa: N802
@@ -192,14 +199,11 @@ class DockWindow(QWidget):
 
     # --- сворачивание ---
     def toggle_minimize(self) -> None:
-        self._minimized = not self._minimized
-        self.body.setVisible(not self._minimized)
-        self.grip.setVisible(not self._minimized)
-        if self._minimized:
-            self._pre_min_h = self.height()
-            self.resize(self.width(), self.TITLE_H + 4)
+        # Внутри MDI-области сворачиванием управляет сама QMdiArea.
+        if self.isMinimized():
+            self.showNormal()
         else:
-            self.resize(self.width(), max(self._pre_min_h, self.MIN_H))
+            self.showMinimized()
 
     # --- определение зоны захвата границы ---
     def _hit_border(self, pos: QPoint) -> str | None:
@@ -262,9 +266,9 @@ class DockWindow(QWidget):
             return super().eventFilter(obj, event)
         etype = event.type()
         if etype == QEvent.MouseButtonPress:
-            # Клик по содержимому тоже поднимает окно: иначе активное окно
+            # Клик по содержимому тоже активирует окно: иначе активное окно
             # оставалось под соседним, хотя работают именно с ним.
-            self.raise_()
+            self._activate()
         if etype in (QEvent.MouseMove, QEvent.Enter):
             if self._resize_mode is None and self._drag_offset is None:
                 try:
@@ -307,7 +311,7 @@ class DockWindow(QWidget):
 
     # --- перемещение / изменение размера ---
     def mousePressEvent(self, event) -> None:  # noqa: N802
-        self.raise_()
+        self._activate()
         pos = event.position().toPoint()
         if event.button() == Qt.LeftButton:
             mode = self._hit_border(pos)
@@ -355,8 +359,10 @@ class DockWindow(QWidget):
             event.accept()
             return
         # Курсор подсказывает, что за границу окно можно растянуть.
-        self._update_cursor(pos)
+        # После super(): QMdiSubWindow сам ставит курсор у краёв, наш должен
+        # применяться последним, иначе встроенная логика его перебьёт.
         super().mouseMoveEvent(event)
+        self._update_cursor(pos)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         self._drag_offset = None

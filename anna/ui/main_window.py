@@ -94,10 +94,11 @@ class _Workspace(QWidget):
             QTimer.singleShot(0, self._restore_children)
 
     def _restore_children(self) -> None:
+        # В QMdiArea окна прячутся/показываются вместе с областью автоматически;
+        # достаточно восстановить намерение пользователя для каждого окна.
         for win in self.main.docks.windows.values():
             if win.property("was_visible"):
-                win.setVisible(False)
-                win.setVisible(True)
+                win.set_user_visible(True)
                 win.raise_()
 
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -193,6 +194,13 @@ class MainWindow(QMainWindow):
             self._default_layout()
 
         self.workspace.installEventFilter(self)
+        # Единственный источник истины о фокусе: какое окно (документа или
+        # главное) реально активно. Не полагаемся на ImageWindow.activated,
+        # который приходит только при ActivationChange и пропускает часть
+        # переключений.
+        app = QApplication.instance()
+        if app is not None:
+            app.focusChanged.connect(self._on_focus_changed)
         bus.emit("app.started")
 
     # --- дочерние окна ---
@@ -227,8 +235,12 @@ class MainWindow(QMainWindow):
         # Панель инструментов — отдельное окно (self.tools), расставляем его
         # рядом с окном документа при первом запуске.
         self.tools.setGeometry(QRect(20, 20, 560, 420))
-        self.layers.parentWidget().setGeometry(QRect(660, 20, 340, 200))
-        self.ai.parentWidget().setGeometry(QRect(660, 240, 340, 340))
+        layers_win = self.docks.windows.get("layers")
+        ai_win = self.docks.windows.get("ai")
+        if layers_win is not None:
+            layers_win.setGeometry(QRect(660, 20, 340, 200))
+        if ai_win is not None:
+            ai_win.setGeometry(QRect(660, 240, 340, 340))
         placed = {"layers", "ai"}
         extras = [w for k, w in self.docks.windows.items() if k not in placed]
         if extras:
@@ -248,8 +260,7 @@ class MainWindow(QMainWindow):
     def _restore_children(self) -> None:
         for win in self.docks.windows.values():
             if win.property("was_visible"):
-                win.setParent(self.workspace)
-                win.show()
+                win.set_user_visible(True)
                 win.raise_()
         if not getattr(self, "_layout_restored", False):
             self._default_layout()
@@ -750,6 +761,21 @@ class MainWindow(QMainWindow):
         # поднимаем его, чтобы не провалилось под документное окно.
         self.tools.raise_()
 
+    def _on_focus_changed(self, old, new) -> None:
+        """Реальный фокус сменился: определить активное окно документа.
+
+        Слушаем QApplication.focusChanged, а не ImageWindow.activated:
+        сигнал активации приходит только при ActivationChange и пропускает
+        переключения между окнами одного приложения.
+        """
+        win = new.window() if new is not None else None
+        if isinstance(win, ImageWindow):
+            if win is not self._active_image_window:
+                self._on_image_window_activated(win)
+            return
+        # Фокус ушёл в главное окно или его панели: панель слоёв продолжает
+        # показывать последний активный документ (см. _active_doc).
+
     def _on_image_window_closed(self, win: ImageWindow) -> None:
         """Сохранить геометрию закрываемого окна с документом."""
         g = win.frameGeometry()
@@ -797,7 +823,7 @@ class MainWindow(QMainWindow):
         key = f"doc_{len(self._doc_windows) + 1}"
         win = self.docks.add(key, title, canvas)
         # Каскадом, чтобы новое окно не накрывало предыдущее целиком.
-        base = self.canvas.parentWidget().geometry()
+        base = self.docks.windows["canvas"].geometry()
         offset = 30 * (len(self._doc_windows) + 1)
         win.setGeometry(QRect(base.x() + offset, base.y() + offset, 640, 480))
         win.set_user_visible(True)
@@ -1073,7 +1099,9 @@ class MainWindow(QMainWindow):
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         if obj is self.workspace and event.type() == QEvent.MouseButtonPress:
             for win in self.docks.windows.values():
-                if win.geometry().contains(win.mapFromGlobal(event.globalPosition().toPoint())):
+                if not win.isVisible():
+                    continue
+                if win.rect().contains(win.mapFromGlobal(event.globalPosition().toPoint())):
                     return False
             self.workspace.setFocus()
         return False

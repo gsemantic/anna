@@ -1,26 +1,44 @@
-"""Менеджер дочерних окон: сетка, привязка, сохранение состояния."""
+"""Менеджер дочерних окон: MDI-область, сетка, привязка, сохранение состояния."""
 
 from __future__ import annotations
 
 import logging
 
-from PySide6.QtCore import QPoint, QRect
-from PySide6.QtWidgets import QWidget
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt
+from PySide6.QtGui import QBrush
+from PySide6.QtWidgets import QMdiArea, QWidget
 
 from .dock_window import DockWindow
 
 log = logging.getLogger(__name__)
 
 
-class DockManager:
-    """Создаёт дочерние окна, раскладывает по сетке и хранит состояние."""
+class DockManager(QObject):
+    """Создаёт дочерние окна в QMdiArea, раскладывает по сетке и хранит состояние."""
 
     def __init__(self, host: QWidget, settings) -> None:
+        super().__init__(host)
         self.host = host
         self.settings = settings
         self.windows: dict[str, DockWindow] = {}
         # Прозрачность тела новых окон (обновляется из темы).
         self.body_opacity = 0.96
+        # MDI-область: держит окна, управляет их наложением и активацией.
+        # Фон прозрачный, чтобы была видна сетка рабочей области под ней.
+        self.area = QMdiArea(host)
+        self.area.setFrameShape(QMdiArea.NoFrame)
+        self.area.setBackground(QBrush(Qt.NoBrush))
+        self.area.viewport().setAutoFillBackground(False)
+        self.area.setGeometry(host.rect())
+        self.area.show()
+        host.installEventFilter(self)
+
+    # --- геометрия области при изменении размера рабочей области ---
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj is self.host and event.type() == QEvent.Resize:
+            self.area.setGeometry(self.host.rect())
+            self.clamp_all()
+        return False
 
     # --- конфигурация сетки ---
     @property
@@ -52,10 +70,10 @@ class DockManager:
 
     def add(self, key: str, title: str, child: QWidget) -> DockWindow:
         win = DockWindow(key, title, child)
-        win.setParent(self.host)
         # Окно спрашивает менеджер, куда примагнитить позицию при перетаскивании.
         win.snap_func = self.snap_point
         win.set_body_opacity(self.body_opacity)
+        self.area.addSubWindow(win)
         self.windows[key] = win
         return win
 

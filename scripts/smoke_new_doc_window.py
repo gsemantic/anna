@@ -9,7 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
 def main() -> int:
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QMdiArea
 
     app = QApplication(sys.argv)  # noqa: F841
     from PIL import Image
@@ -114,7 +114,9 @@ def main() -> int:
         )
         app.sendEvent(body, ev)
         app.processEvents()
-        order = win.workspace.children()
+        for _ in range(5):
+            app.processEvents()
+        order = win.docks.area.subWindowList(QMdiArea.StackingOrder)
         print("Клик поднял окно:", order.index(low) > order.index(high))
         if order.index(low) < order.index(high):
             print("-> False: клик по телу не поднимает окно")
