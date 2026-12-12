@@ -219,9 +219,11 @@ def main() -> int:
     panel2.prompt.setPlainText("кот")
     panel2.mode.setCurrentIndex(1)
     app.processEvents()
+    # Сбрасываем до клика: иначе быстрый ответ успел бы записать req,
+    # и captured.clear() стёр бы его (гонка -> ложный провал).
+    captured.clear()
     panel2.run.click()
     deadline = time.monotonic() + 3
-    captured.clear()
     while time.monotonic() < deadline and "req" not in captured:
         app.processEvents()
         time.sleep(0.01)
