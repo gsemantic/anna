@@ -768,13 +768,23 @@ class MainWindow(QMainWindow):
         сигнал активации приходит только при ActivationChange и пропускает
         переключения между окнами одного приложения.
         """
-        win = new.window() if new is not None else None
+        # new может быть не виджетом (или уже удалённым C++-объектом) —
+        # window() в этом случае недоступен или падает.
+        try:
+            win = new.window() if new is not None else None
+        except RuntimeError:
+            return
         if isinstance(win, ImageWindow):
             if win is not self._active_image_window:
                 self._on_image_window_activated(win)
             return
-        # Фокус ушёл в главное окно или его панели: панель слоёв продолжает
-        # показывать последний активный документ (см. _active_doc).
+        # Фокус ушёл в главное окно или его панели: панель инструментов
+        # возвращаем к холсту последнего активного документа, чтобы кнопки
+        # не оставались привязанными к «чужому» холсту.
+        if win is self:
+            last = getattr(self, "_active_image_window", None)
+            if last is not None and last.isVisible() and last.canvas is not None:
+                self.tools.set_canvas(last.canvas)
 
     def _on_image_window_closed(self, win: ImageWindow) -> None:
         """Сохранить геометрию закрываемого окна с документом."""
@@ -798,8 +808,9 @@ class MainWindow(QMainWindow):
         if dlg.exec() != NewDocumentDialog.Accepted:
             return
         doc = dlg.create_document()
-        # Окно создаём без родителя: оно не прячется под главным при потере фокуса.
-        win = ImageWindow(doc, self.theme)
+        # Parent — главное окно: Qt держит окно документа над родителем
+        # (transient), и оно не проваливается под главное при потере фокуса.
+        win = ImageWindow(doc, self.theme, parent=self)
         self._show_image_window(win, "Anna — новый документ")
         self.layers.refresh()
 
@@ -854,7 +865,7 @@ class MainWindow(QMainWindow):
         win = self._last_image_window
         if win is None or win.doc is None:
             doc = ImageDocument.from_image(img, path)
-            win = ImageWindow(doc, self.theme)
+            win = ImageWindow(doc, self.theme, parent=self)
             self._show_image_window(win, f"Anna — {path.rsplit('/', 1)[-1]}")
             self.layers.refresh()
             self.statusBar().showMessage(f"Открыт документ: {Path(path).name}", 3000)
@@ -889,8 +900,8 @@ class MainWindow(QMainWindow):
             return
         from ..images.document import ImageDocument
         doc = ImageDocument.from_image(img, path)
-        # Без parent: окно не прячется под главным при потере фокуса.
-        win = ImageWindow(doc, self.theme)
+        # Parent — главное окно: окно документа остаётся над ним (transient).
+        win = ImageWindow(doc, self.theme, parent=self)
         self._show_image_window(win, f"Anna — {path.rsplit('/', 1)[-1]}")
 
     def open_file_as_layer(self) -> None:

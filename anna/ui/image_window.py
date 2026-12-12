@@ -40,11 +40,10 @@ class ImageWindow(QMainWindow):
         parent=None,
         on_closed=None,
     ) -> None:
-        # Топ-уровневое окно без родителя: ссылку держит MainWindow._image_windows
-        # (защита от GC). Без WindowStaysOnTopHint: on-top накрывает собственные
-        # диалоги (файловый браузер) и другие окна. Вместо этого MainWindow при
-        # активации поднимает окна холстов над главным (см. changeEvent), поэтому
-        # они не проваливаются под ним, а диалоги нормально лежат поверх окна.
+        # Окно документа с parent=MainWindow: Qt делает его transient-окном
+        # над родителем, поэтому оно не проваливается под главное при потере
+        # фокуса. Без WindowStaysOnTopHint: on-top накрывал бы собственные
+        # диалоги (файловый браузер) и другие окна приложения.
         super().__init__(parent, Qt.Window)
         self.setWindowTitle("Anna — изображение")
         self.resize(800, 600)

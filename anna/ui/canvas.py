@@ -114,6 +114,10 @@ class Canvas(QWidget):
         self.guides_color = QColor(90, 156, 255, 180)
         self.show_guides = True
         self.setMouseTracking(True)
+        # Холст принимает фокус при клике: иначе QApplication.focusChanged
+        # не срабатывает при переключении между окнами документов, и панель
+        # инструментов остаётся привязанной к прошлому холсту.
+        self.setFocusPolicy(Qt.StrongFocus)
         self.refresh()
 
     def set_grid_color(self, color: QColor) -> None:
