@@ -836,6 +836,29 @@ class Canvas(QWidget):
             return QPoint(int(p.x() * z + ox), int(p.y() * z + oy))
 
         cyan = QPen(QColor(0, 200, 255), 1.5, Qt.DashLine)
+        # Незавершённое лассо / полигональное лассо / перо: рисуем контур по точкам
+        pts: list[QPoint] = []
+        if self.tool == "select_lasso" and self._lasso_points:
+            pts = self._lasso_points
+        elif self.tool == "select_poly_lasso" and self._poly_points:
+            pts = self._poly_points
+        elif self.tool == "pen" and self._pen_points:
+            pts = self._pen_points
+        if len(pts) >= 2:
+            painter.setPen(cyan if self.tool.startswith("select") else QPen(self.brush_color, 1.5))
+            screen = [to_screen(p) for p in pts]
+            for a, b in zip(screen, screen[1:]):
+                painter.drawLine(a, b)
+            if self.tool == "select_poly_lasso":
+                # Пунктир от последней вершины к первой: клик по ней замкнёт контур
+                painter.setPen(QPen(QColor(0, 200, 255, 120), 1, Qt.DotLine))
+                painter.drawLine(screen[-1], screen[0])
+            return
+        # Линия градиента от первой точки к курсору
+        if self.tool == "gradient" and self._gradient_p1 is not None and self._gradient_preview_pos is not None:
+            painter.setPen(QPen(self.brush_color, 1.5, Qt.DashLine))
+            painter.drawLine(to_screen(self._gradient_p1), to_screen(self._gradient_preview_pos))
+            return
         # Рамка эллипса / прямоугольника в процессе перетаскивания
         if getattr(self, "_selecting", False) and self._sel_start is not None and self._sel_end is not None:
             painter.setPen(cyan)
@@ -872,6 +895,7 @@ class Canvas(QWidget):
         self.document.crop(r)
         self.selection = None
         self.selection_path = None
+        self._selection_mask = None
         self._selecting = False
         self._pan_offset = QPoint(0, 0)
         self.refresh()
@@ -880,6 +904,7 @@ class Canvas(QWidget):
     def clear_selection(self) -> None:
         self.selection = None
         self.selection_path = None
+        self._selection_mask = None
         self._selecting = False
         self._lasso_points = []
         self._poly_points = []
@@ -976,9 +1001,13 @@ class Canvas(QWidget):
         # Сохраняем как path + bounding rect
         if mask is None or mask.size == (0, 0):
             return
-        # Для crop_to_selection оставляем QRect bounding box;
-        # в дальнейшем можно заменить на маскирование
-        self.selection = QRect(0, 0, mask.size[0], mask.size[1])
+        # Для отображения и crop_to_selection нужен bbox самой маски, а не
+        # весь холст: иначе рамка выделения охватывает всё изображение.
+        bbox = mask.getbbox()
+        if bbox is None:
+            self._selection_mask = None
+            return
+        self.selection = QRect(bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1])
         self.selection_path = None
         # Сохраняем маску для операций (clear, crop)
         self._selection_mask = mask

@@ -60,6 +60,33 @@ def main() -> int:
     canvas.tool = "clone"
     canvas._clone_source = QPoint(50, 50)
     render("clone_source")
+    canvas._clone_source = None
+
+    # Незавершённое лассо
+    canvas.tool = "select_lasso"
+    canvas._lasso_points = [QPoint(10, 10), QPoint(60, 20), QPoint(40, 70)]
+    render("lasso_in_progress")
+    canvas._lasso_points = []
+
+    # Полигональное лассо с пунктиром замыкания
+    canvas.tool = "select_poly_lasso"
+    canvas._poly_points = [QPoint(10, 10), QPoint(70, 10), QPoint(40, 60)]
+    render("poly_in_progress")
+    canvas._poly_points = []
+
+    # Перо: контур до фиксации
+    canvas.tool = "pen"
+    canvas._pen_points = [QPoint(10, 80), QPoint(60, 90), QPoint(90, 40)]
+    render("pen_in_progress")
+    canvas._pen_points = []
+
+    # Градиент: линия от первой точки к курсору
+    canvas.tool = "gradient"
+    canvas._gradient_p1 = QPoint(5, 5)
+    canvas._gradient_preview_pos = QPoint(70, 50)
+    render("gradient_preview")
+    canvas._gradient_p1 = None
+    canvas._gradient_preview_pos = None
 
     # Готовое path-выделение (lasso) должно масштабироваться с зумом
     canvas.tool = "select_lasso"

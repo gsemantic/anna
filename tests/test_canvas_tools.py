@@ -11,7 +11,7 @@ from PIL import Image
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import QPoint  # noqa: E402
+from PySide6.QtCore import QPoint, QRect  # noqa: E402
 from PySide6.QtGui import QColor  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
@@ -93,6 +93,44 @@ def test_magic_wand_selects_region(app):
     assert canvas._selection_mask.size == (40, 30)
     assert canvas._selection_mask.getpixel((1, 1)) == 255
     assert canvas._selection_mask.getpixel((30, 25)) == 0
+
+
+def test_magic_wand_selection_is_mask_bbox(app):
+    canvas = make_canvas(app)
+    layer = canvas.document.layers[canvas.document.active]
+    img = layer.image.copy()
+    for x in range(5, 15):
+        for y in range(4, 9):
+            img.putpixel((x, y), (0, 255, 0, 255))
+    layer.image = img
+    canvas._magic_wand_select(QPoint(6, 5))
+    # Рамка выделения — bbox маски, а не весь холст
+    assert canvas.selection == QRect(5, 4, 10, 5)
+
+
+def test_crop_to_selection_resets_mask(app):
+    canvas = make_canvas(app)
+    layer = canvas.document.layers[canvas.document.active]
+    img = layer.image.copy()
+    for x in range(0, 20):
+        for y in range(0, 10):
+            img.putpixel((x, y), (255, 0, 0, 255))
+    layer.image = img
+    canvas._magic_wand_select(QPoint(1, 1))
+    assert canvas._selection_mask is not None
+    assert canvas.crop_to_selection() is True
+    assert canvas.selection is None
+    assert canvas._selection_mask is None
+    assert (canvas.document.width, canvas.document.height) == (20, 10)
+
+
+def test_clear_selection_resets_mask(app):
+    canvas = make_canvas(app)
+    canvas._magic_wand_select(QPoint(1, 1))
+    canvas.clear_selection()
+    assert canvas.selection is None
+    assert canvas.selection_path is None
+    assert canvas._selection_mask is None
 
 
 def test_set_tool_resets_state(app):
