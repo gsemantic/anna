@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QPushButton,
+    QSlider,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -301,6 +302,7 @@ class ToolsPanel(QMainWindow):
         self._buttons: dict[str, "ToolButton"] = {}
         self._group = QButtonGroup(self)
         self._group.setExclusive(True)
+        self._tolerance_widgets: list[QWidget] = []  # инициализация до _build_buttons
 
         central = QWidget()
         lay = QVBoxLayout(central)
@@ -340,6 +342,26 @@ class ToolsPanel(QMainWindow):
         row_aux.addWidget(color_btn)
         row_aux.addStretch(1)
         lay.addLayout(row_aux)
+
+        # Толерантность волшебной палочки (скрыт для других инструментов)
+        tol_lbl = QLabel("Порог:")
+        self.tolerance_slider = QSlider(Qt.Horizontal)
+        self.tolerance_slider.setRange(0, 100)
+        self.tolerance_slider.setValue(
+            getattr(canvas, "magic_tolerance", 32) if canvas else 32
+        )
+        self.tolerance_slider.setFixedWidth(120)
+        self.tolerance_label = QLabel(str(self.tolerance_slider.value()))
+        self.tolerance_label.setFixedWidth(24)
+        self.tolerance_slider.valueChanged.connect(self._on_tolerance_changed)
+        self._tolerance_widgets = [tol_lbl, self.tolerance_slider, self.tolerance_label]
+        row_tol = QHBoxLayout()
+        row_tol.addWidget(tol_lbl)
+        row_tol.addWidget(self.tolerance_slider)
+        row_tol.addWidget(self.tolerance_label)
+        row_tol.addStretch(1)
+        lay.addLayout(row_tol)
+        self._show_tolerance_if_needed()
 
         # Комбо-список инструментов
         row_bottom = QHBoxLayout()
@@ -435,10 +457,24 @@ class ToolsPanel(QMainWindow):
                 self.tools.setCurrentText(key)
             finally:
                 self._tools_syncing = False
+        self._show_tolerance_if_needed()
 
     def _set_brush_size(self, v: int) -> None:
         if self._canvas is not None:
             self._canvas.brush_size = v
+
+    def _on_tolerance_changed(self, v: int) -> None:
+        self.tolerance_label.setText(str(v))
+        if self._canvas is not None:
+            self._canvas.magic_tolerance = v
+
+    def _show_tolerance_if_needed(self) -> None:
+        """Показать/скрыть строку порога для волшебной палочки и заливки."""
+        show = self._canvas is not None and self._canvas.tool in (
+            "select_magic_wand", "paint_bucket",
+        )
+        for w in self._tolerance_widgets:
+            w.setVisible(show)
 
     def _pick_color(self) -> None:
         from PySide6.QtWidgets import QColorDialog

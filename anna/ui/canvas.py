@@ -108,6 +108,8 @@ class Canvas(QWidget):
         self._gradient_preview_pos: QPoint | None = None
         # Маска для magic_wand (PIL L)
         self._selection_mask = None
+        # Толерантность волшебной палочки (0–100, по умолчанию 32)
+        self.magic_tolerance = 32
         # Сетка поверх изображения (как в Photoshop)
         settings = get_settings()
         self.show_grid = bool(settings.get("grid.enabled", True))
@@ -1246,7 +1248,7 @@ class Canvas(QWidget):
         if not (0 <= pos.x() < flat.width and 0 <= pos.y() < flat.height):
             return
         r, g, b, a = flat.getpixel((pos.x(), pos.y()))
-        mask = self._flood_mask(flat, pos.x(), pos.y(), r, g, b, a, MAGIC_TOLERANCE_DEFAULT)
+        mask = self._flood_mask(flat, pos.x(), pos.y(), r, g, b, a, self.magic_tolerance)
         # Сохраняем как path + bounding rect
         if mask is None or mask.size == (0, 0):
             return
@@ -1337,7 +1339,7 @@ class Canvas(QWidget):
         if not (0 <= lx < img.width and 0 <= ly < img.height):
             return
         cr, cg, cb, ca = img.getpixel((lx, ly))
-        mask = self._flood_mask(img, lx, ly, cr, cg, cb, ca, MAGIC_TOLERANCE_DEFAULT)
+        mask = self._flood_mask(img, lx, ly, cr, cg, cb, ca, self.magic_tolerance)
         if mask is None:
             return
         color = self.brush_color
