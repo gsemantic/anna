@@ -1257,7 +1257,12 @@ class Canvas(QWidget):
             self._selection_mask = None
             return
         self.selection = QRect(bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1])
-        self.selection_path = None
+        # Строим контур маски для отображения
+        path = self._mask_to_path(mask)
+        if path is not None:
+            self.selection_path = path
+        else:
+            self.selection_path = None
         # Сохраняем маску для операций (clear, crop)
         self._selection_mask = mask
         self.update()
@@ -1288,6 +1293,7 @@ class Canvas(QWidget):
             near[sy, sx] = True
         mask = np.zeros((h, w), dtype=bool)
         mask[sy, sx] = True
+        prev_sum = 0
         while True:
             grown = mask.copy()
             # Расширяем на 4 соседа (сдвиги) и оставляем только попадающие в допуск.
@@ -1296,11 +1302,77 @@ class Canvas(QWidget):
             grown[:, 1:] |= mask[:, :-1]
             grown[:, :-1] |= mask[:, 1:]
             grown &= near
-            if np.array_equal(grown, mask):
+            new_sum = grown.sum()
+            if new_sum == prev_sum:
                 break
+            prev_sum = new_sum
             mask = grown
         data = (mask.astype(np.uint8) * 255).tobytes()
         return PILImage.frombytes("L", (w, h), data)
+
+    @staticmethod
+    def _mask_to_path(mask: PILImage.Image) -> QPainterPath | None:
+        """Построить QPainterPath по контуру бинарной маски (L).
+
+        Алгоритм: ищем пиксели на границе маски (сосед = 0 или край)
+        и строим полигональный путь через центры таких пикселей
+        (без сортировки — все граничные точки в порядке обхода).
+        """
+        import numpy as np
+
+        arr = np.asarray(mask, dtype=np.uint8)
+        if arr.max() == 0:
+            return None
+        h, w = arr.shape
+        # Граница: пиксель маски, у которого хотя бы один из 4-соседей
+        # вне маски или за краем изображения.
+        sel = arr > 0
+        border = np.zeros_like(sel)
+        # Верх/низ/лево/право
+        border[1:, :] |= sel[1:, :] & ~sel[:-1, :]
+        border[:-1, :] |= sel[:-1, :] & ~sel[1:, :]
+        border[:, 1:] |= sel[:, 1:] & ~sel[:, :-1]
+        border[:, :-1] |= sel[:, :-1] & ~sel[:, 1:]
+        # Края изображения — тоже граница
+        border[0, :] |= sel[0, :]
+        border[-1, :] |= sel[-1, :]
+        border[:, 0] |= sel[:, 0]
+        border[:, -1] |= sel[:, -1]
+
+        ys, xs = np.where(border)
+        if len(xs) == 0:
+            return None
+
+        # Упорядочим точки: начинаем с самой левой-верхней граничной,
+        # затем жадно идём к ближайшей непосещённой.
+        # Для ускорения: precompute все точки в set.
+        pts = list(zip(xs.tolist(), ys.tolist()))
+        pts_set = set(pts)
+        # Начальная точка
+        start_idx = int(np.argmin(xs + ys * w))  # nearest top-left
+        ordered: list[tuple[int, int]] = [pts.pop(start_idx)]
+        pts_set.remove(ordered[-1])
+        pts = list(pts_set)  # пересоздаём список без удалённой точки
+        while pts:
+            cx, cy = ordered[-1]
+            # Поиск ближайшей непосещённой (среди граничных)
+            best_d = float('inf')
+            best_i = 0
+            for i, (nx, ny) in enumerate(pts):
+                d = (nx - cx) ** 2 + (ny - cy) ** 2
+                if d < best_d:
+                    best_d = d
+                    best_i = i
+            ordered.append(pts.pop(best_i))
+
+        path = QPainterPath()
+        if not ordered:
+            return None
+        path.moveTo(ordered[0][0], ordered[0][1])
+        for x, y in ordered[1:]:
+            path.lineTo(x, y)
+        path.closeSubpath()
+        return path
 
     def _flood_fill(self, pos: QPoint) -> None:
         """Заливка цветом кисти (paint_bucket) на активном слое."""
