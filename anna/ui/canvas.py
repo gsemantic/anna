@@ -6,6 +6,8 @@ _pan_offset, зум — колёсиком мыши (Ctrl+колесо).
 
 from __future__ import annotations
 
+import math
+
 from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
@@ -592,7 +594,7 @@ class Canvas(QWidget):
             self.selection = None
             self.update()
             return
-        if self.tool in ("select", "select_rect"):
+        if self.tool in ("select", "select_rect", "select_triangle", "select_star", "select_hexagon", "select_heart"):
             self._selecting = True
             self._sel_moved = False
             self._sel_press_screen = event.position().toPoint()
@@ -812,6 +814,25 @@ class Canvas(QWidget):
                     self.selection_path = path
                     self.update()
                     return
+            if self.tool in ("select_triangle", "select_star", "select_hexagon", "select_heart"):
+                rect: QRect | None = None
+                if (
+                    self._sel_moved
+                    and self._sel_start is not None
+                    and self._sel_end is not None
+                ):
+                    x0, x1 = sorted((self._sel_start.x(), self._sel_end.x()))
+                    y0, y1 = sorted((self._sel_start.y(), self._sel_end.y()))
+                    rect = self._clamp_rect(QRect(x0, y0, x1 - x0, y1 - y0))
+                    if rect.width() < SELECT_MIN_SIZE_PX or rect.height() < SELECT_MIN_SIZE_PX:
+                        rect = None
+                if rect is not None:
+                    path = self._make_shape_path(self.tool, rect)
+                    if path is not None:
+                        self.selection = rect
+                        self.selection_path = path
+                        self.update()
+                return
             rect: QRect | None = None
             if (
                 self._sel_moved
@@ -953,6 +974,18 @@ class Canvas(QWidget):
             r = QRect(to_screen(self._sel_start), to_screen(self._sel_end)).normalized()
             if self.tool == "select_ellipse":
                 painter.drawEllipse(r)
+            elif self.tool in ("select_triangle", "select_star", "select_hexagon", "select_heart"):
+                # Для фигур рисуем контур по прямоугольнику в пикселях документа,
+                # а затем масштабируем. Проще всего — построить путь для того же rect
+                # в координатах документа и отобразить на экран.
+                doc_r = QRect(self._sel_start, self._sel_end).normalized()
+                if doc_r.width() > 0 and doc_r.height() > 0:
+                    path = self._make_shape_path(self.tool, doc_r)
+                    if path is not None:
+                        transform = QTransform()
+                        transform.translate(ox, oy)
+                        transform.scale(z, z)
+                        painter.drawPath(transform.map(path))
             else:
                 painter.drawRect(r)
             return
@@ -1043,6 +1076,75 @@ class Canvas(QWidget):
         x0, x1 = sorted((self._sel_start.x(), self._sel_end.x()))
         y0, y1 = sorted((self._sel_start.y(), self._sel_end.y()))
         return self._clamp_rect(QRect(x0, y0, x1 - x0, y1 - y0))
+
+    @staticmethod
+    def _make_shape_path(tool: str, rect: QRect) -> QPainterPath | None:
+        """Построить QPainterPath для фигуры выделения (треугольник/звезда/шестиугольник/сердце)."""
+        path = QPainterPath()
+        cx = rect.x() + rect.width() / 2.0
+        cy = rect.y() + rect.height() / 2.0
+        w = rect.width()
+        h = rect.height()
+        if tool == "select_triangle":
+            path.moveTo(cx, rect.top())
+            path.lineTo(rect.left(), rect.bottom())
+            path.lineTo(rect.right(), rect.bottom())
+            path.closeSubpath()
+            return path
+        if tool == "select_star":
+            # 5-конечная звезда
+            outer_rx = w / 2.0
+            outer_ry = h / 2.0
+            inner_rx = outer_rx * 0.382
+            inner_ry = outer_ry * 0.382
+            pts: list[tuple[float, float]] = []
+            for i in range(10):
+                angle = -90.0 + 36.0 * i  # градусов, начиная с верхней точки
+                rad = angle * 3.141592653589793 / 180.0
+                if i % 2 == 0:
+                    rxo, ryo = outer_rx, outer_ry
+                else:
+                    rxo, ryo = inner_rx, inner_ry
+                pts.append((cx + rxo * math.cos(rad), cy + ryo * math.sin(rad)))
+            path.moveTo(pts[0][0], pts[0][1])
+            for px, py in pts[1:]:
+                path.lineTo(px, py)
+            path.closeSubpath()
+            return path
+        if tool == "select_hexagon":
+            # Правильный шестиугольник
+            for i in range(6):
+                angle = -90.0 + 60.0 * i
+                rad = angle * 3.141592653589793 / 180.0
+                px = cx + w / 2.0 * math.cos(rad)
+                py = cy + h / 2.0 * math.sin(rad)
+                if i == 0:
+                    path.moveTo(px, py)
+                else:
+                    path.lineTo(px, py)
+            path.closeSubpath()
+            return path
+        if tool == "select_heart":
+            # Сердце: два полукруга + треугольник внизу
+            # Используем cubicTo для аппроксимации
+            # Верхняя левая дуга
+            lx = rect.left()
+            rx = rect.right()
+            ty = rect.top()
+            by = rect.bottom()
+            cw = w / 2.0  # половина ширины
+            # Левая половина сердца
+            path.moveTo(cx, by)
+            # Левая нижняя (к вершине)
+            path.cubicTo(cx * 0.5, by + h * 0.2, lx, by * 0.5 + h * 0.25, lx, ty + h * 0.4)
+            # Левая верхняя дуга
+            path.cubicTo(lx, ty - h * 0.1, cx - cw * 0.15, ty - h * 0.1, cx - cw * 0.2, ty + h * 0.15)
+            # Правая верхняя дуга
+            path.cubicTo(cx + cw * 0.15, ty - h * 0.1, rx, ty - h * 0.1, rx, ty + h * 0.4)
+            # Правая нижняя (к вершине)
+            path.cubicTo(rx, by * 0.5 + h * 0.25, cx * 1.5, by + h * 0.2, cx, by)
+            return path
+        return None
 
     def _finish_lasso(self) -> None:
         """Завершить свободное лассо: собрать контур в QPainterPath."""
