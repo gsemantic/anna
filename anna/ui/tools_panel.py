@@ -275,6 +275,10 @@ class ToolsPanel(QMainWindow):
         self._canvas = canvas  # текущий привязанный Canvas
         self._old_canvas = None
 
+        # Множество инструментов, которые показываются в панели.
+        # По умолчанию — все.
+        self._active_tools: set[str] = {t[0] for t in TOOLS}
+
         self._buttons: dict[str, "ToolButton"] = {}
         self._group = QButtonGroup(self)
         self._group.setExclusive(True)
@@ -285,12 +289,11 @@ class ToolsPanel(QMainWindow):
         lay.setSpacing(4)
 
         self.flow = _FlowWidget()
-        for key, glyph, tip, shortcut in TOOLS:
-            btn = ToolButton(glyph, tip, shortcut, central)
-            btn.clicked.connect(lambda _=False, k=key: self._select_tool(k))
-            self._group.addButton(btn)
-            self._buttons[key] = btn
-            self.flow.addWidget(btn)
+        # Комбо-список инструментов (создаётся до _build_buttons, т.к. _rebuild_combobox его заполняет)
+        self.tools = QComboBox()
+        self._tools_syncing = False
+        self.tools.currentTextChanged.connect(self._on_tools_combobox)
+        self._build_buttons()
         lay.addWidget(self.flow, 1)
 
         # Маркер переполнения: виден, только когда кнопки не помещаются.
@@ -321,10 +324,6 @@ class ToolsPanel(QMainWindow):
 
         # Комбо-список инструментов
         row_bottom = QHBoxLayout()
-        self.tools = QComboBox()
-        self.tools.addItems([k for k, _, _, _ in TOOLS])
-        self._tools_syncing = False
-        self.tools.currentTextChanged.connect(self._on_tools_combobox)
         row_bottom.addWidget(self.tools)
         row_bottom.addStretch(1)
         lay.addLayout(row_bottom)
@@ -451,3 +450,57 @@ class ToolsPanel(QMainWindow):
             for btn in self._buttons.values():
                 btn.apply_theme(theme.accent, theme.accent_text, theme.surface_alt,
                                theme.border, theme.text)
+
+    # --- управление набором активных инструментов ---
+
+    def _build_buttons(self) -> None:
+        """Перестроить кнопки в flow по _active_tools."""
+        # Удаляем старые кнопки из flow и из QButtonGroup синхронно
+        for btn in list(self._buttons.values()):
+            self._group.removeButton(btn)
+            # Убираем из flow._items, чтобы _relayout не трогал удаляемые
+            try:
+                self.flow._items.remove(btn)
+            except ValueError:
+                pass
+            btn.setParent(None)
+            btn.deleteLater()
+        self._buttons.clear()
+
+        for key, glyph, tip, shortcut in TOOLS:
+            if key not in self._active_tools:
+                continue
+            btn = ToolButton(glyph, tip, shortcut, self.flow)
+            btn.clicked.connect(lambda _=False, k=key: self._select_tool(k))
+            self._group.addButton(btn)
+            self._buttons[key] = btn
+            self.flow.addWidget(btn)
+
+        # Синхронизируем активный инструмент
+        if self._canvas is not None:
+            self._sync_active(self._canvas.tool)
+
+        # Обновляем комбобокс внизу
+        self._rebuild_combobox()
+
+    def set_active_tools(self, tools: set[str]) -> None:
+        """Установить, какие инструменты показывать, и перестроить панель."""
+        self._active_tools = set(tools)
+        self._build_buttons()
+
+    def _rebuild_combobox(self) -> None:
+        """Перестроить QComboBox согласно _active_tools."""
+        current = self.tools.currentText()
+        self.tools.blockSignals(True)
+        self.tools.clear()
+        # Добавляем только активные инструменты
+        self.tools.addItems(
+            [tool_id for tool_id, _, _, _ in TOOLS if tool_id in self._active_tools]
+        )
+        # Восстанавливаем текущий, если он ещё в списке
+        if current in self._active_tools:
+            self.tools.setCurrentText(current)
+        elif self._active_tools:
+            first = next(iter(self._active_tools))
+            self.tools.setCurrentText(first)
+        self.tools.blockSignals(False)

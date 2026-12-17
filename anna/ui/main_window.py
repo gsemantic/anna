@@ -31,6 +31,7 @@ from ..core.settings import get_settings
 from pathlib import Path
 
 from ..images.document import ImageDocument
+from ..images.history import push_document_change, snapshot_document
 from .image_window import ImageWindow
 from .new_document_dialog import NewDocumentDialog
 from ..images.io import (
@@ -480,29 +481,29 @@ class MainWindow(QMainWindow):
         # Добавляем раздел инструментов в меню «Вид»
         from .tools_panel import TOOLS
 
-        self._tool_actions: dict[str, QAction] = {}
-        tool_submenu = view_menu.addMenu("Активный инструмент")
-        for tool_id, _, title, shortcut in TOOLS:
+        # Подменю «Инструменты панели» — выбор, какие инструменты видны в панели
+        active_submenu = view_menu.addMenu("Инструменты панели")
+        self._active_tool_actions: list[QAction] = []
+        self._active_tool_set: set[str] = {t[0] for t in TOOLS}  # по умолчанию все
+        for tool_id, _, title, _ in TOOLS:
             act = QAction(title, self, checkable=True)
-            if shortcut:
-                act.setShortcut(QKeySequence(shortcut))
-            act.setChecked(tool_id == self.canvas.tool)
+            act.setChecked(True)  # все включены
 
-            def _set_tool(checked, t=tool_id):
+            def _toggle_active_tool(checked, t=tool_id, a=act):
                 if checked:
-                    self.canvas.set_tool(t)
+                    self._active_tool_set.add(t)
+                else:
+                    self._active_tool_set.discard(t)
+                # Всегда хотя бы один инструмент должен оставаться
+                if not self._active_tool_set:
+                    self._active_tool_set.add(t)
+                    a.setChecked(True)
+                    return
+                self.tools.set_active_tools(self._active_tool_set)
 
-            act.toggled.connect(_set_tool)
-            tool_submenu.addAction(act)
-            self._tool_actions[tool_id] = act
-        self.canvas.toolChanged.connect(self._sync_tool_actions)
-
-    def _sync_tool_actions(self, tool: str) -> None:
-        """Отметить в меню тот инструмент, который активен сейчас."""
-        for key, act in getattr(self, "_tool_actions", {}).items():
-            act.blockSignals(True)
-            act.setChecked(key == tool)
-            act.blockSignals(False)
+            act.toggled.connect(_toggle_active_tool)
+            active_submenu.addAction(act)
+            self._active_tool_actions.append((tool_id, act))
 
     # --- сетка ---
     def _set_grid_visible(self, enabled: bool) -> None:
@@ -698,7 +699,9 @@ class MainWindow(QMainWindow):
         else:
             from ..images.document import Layer
 
+            before = snapshot_document(self.doc)
             self.doc.add_layer(Layer("AI", image.convert("RGBA")))
+            push_document_change(self.doc, "AI-слой", before)
         self.canvas.document = self.doc
         self.canvas.refresh()
         self.layers.refresh()
@@ -1051,7 +1054,9 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Открыт документ: {Path(path).name}", 3000)
             return
         name = Path(path).stem
+        before = snapshot_document(win.doc)
         win.doc.add_layer(Layer(name, img.convert("RGBA")))
+        push_document_change(win.doc, f"Открыть слой: {name}", before)
         win.canvas.refresh()
         self.layers.refresh()
         # После закрытия модального QFileDialog MainWindow может перекрыть
@@ -1116,7 +1121,9 @@ class MainWindow(QMainWindow):
             from ..images.document import Layer
             name = Path(path).stem
             rgba = img.convert("RGBA")
+            before = snapshot_document(self.doc)
             self.doc.add_layer(Layer(name, rgba))
+            push_document_change(self.doc, f"Открыть слой: {name}", before)
             self.canvas.document = self.doc
             self.canvas._fit_to_view()
             self.layers.refresh()
@@ -1215,7 +1222,9 @@ class MainWindow(QMainWindow):
         else:
             from ..images.document import Layer
             name = url.rsplit("/", 1)[-1].rsplit("?", 1)[0] or "URL"
+            before = snapshot_document(self.doc)
             self.doc.add_layer(Layer(name, rgba))
+            push_document_change(self.doc, f"URL-слой: {name}", before)
         self.canvas.document = self.doc
         self.canvas._fit_to_view()
         self.layers.refresh()

@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..images.document import ImageDocument
+from ..images.history import push_document_change, snapshot_document
 from ..images.io import file_dialog_filter, load_image, save_image
 from ..core.settings import get_settings
 from ..utils.logger import ui_event
@@ -563,7 +564,9 @@ class ImageWindow(QMainWindow):
         else:
             from ..images.document import Layer
 
+            before = snapshot_document(self.doc)
             self.doc.add_layer(Layer(path.rsplit('/', 1)[-1], img.convert("RGBA")))
+            push_document_change(self.doc, f"Открыть слой: {path.rsplit('/', 1)[-1]}", before)
             self.canvas.refresh()
         self.setWindowTitle(f"Anna — {path.rsplit('/', 1)[-1]}")
         self.raise_()

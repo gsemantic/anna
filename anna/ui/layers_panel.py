@@ -20,6 +20,7 @@ from ..images.history import (
     snapshot_document,
     snapshots_equal,
 )
+from ..core.settings import get_settings
 from ..utils.logger import ui_event
 from .clipboard import ClipData, get_clipboard, set_clipboard
 
@@ -90,15 +91,38 @@ class LayersPanel(QWidget):
         self.spin_y.valueChanged.connect(self._on_pos_changed)
         row5.addWidget(self.spin_y)
 
+        # Контейнер для операций (сворачиваемый)
+        self.ops_widget = QWidget()
+        ops_lay = QVBoxLayout(self.ops_widget)
+        ops_lay.setContentsMargins(0, 0, 0, 0)
+        ops_lay.setSpacing(6)
+        ops_lay.addLayout(row1)
+        ops_lay.addLayout(row2)
+        ops_lay.addLayout(row3)
+        ops_lay.addLayout(row4)
+        ops_lay.addLayout(row5)
+
+        # Кнопка сворачивания операций
+        self.toggle_ops_btn = QPushButton("▾ Операции")
+        self.toggle_ops_btn.setFlat(True)
+        self.toggle_ops_btn.setStyleSheet(
+            "QPushButton { text-align: left; padding: 2px 4px; font-weight: bold; }"
+        )
+        self.toggle_ops_btn.clicked.connect(self._toggle_operations)
+
+        # Восстановить состояние свёрнутости из last_session
+        settings = get_settings()
+        collapsed = settings.get("last_session.layers_ops_collapsed", False)
+        if collapsed:
+            self.ops_widget.setVisible(False)
+            self.toggle_ops_btn.setText("▸ Операции")
+
         lay = QVBoxLayout(self)
         lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(6)
         lay.addWidget(self.list, 1)
-        lay.addLayout(row1)
-        lay.addLayout(row2)
-        lay.addLayout(row3)
-        lay.addLayout(row4)
-        lay.addLayout(row5)
+        lay.addWidget(self.toggle_ops_btn)
+        lay.addWidget(self.ops_widget)
         self._updating = False
         self.refresh()
 
@@ -207,6 +231,14 @@ class LayersPanel(QWidget):
             self.spin_x.setValue(layer.x)
             self.spin_y.setValue(layer.y)
         self._updating = False
+
+    def _toggle_operations(self) -> None:
+        """Свернуть/развернуть панель операций со слоями."""
+        collapsed = self.ops_widget.isHidden()
+        self.ops_widget.setVisible(collapsed)
+        self.toggle_ops_btn.setText("▸ Операции" if not collapsed else "▾ Операции")
+        # Сохраняем состояние в last_session (будет записано при сохранении настроек)
+        get_settings().set("last_session.layers_ops_collapsed", not collapsed)
 
     # --- контекстное меню ---
     def _show_layer_context_menu(self, pos) -> None:
