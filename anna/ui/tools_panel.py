@@ -27,6 +27,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..core.settings import get_settings
+
 # Полный набор инструментов в стиле Photoshop
 # (id, glyph/unicode, tooltip, shortcut)
 TOOLS = [
@@ -288,8 +290,14 @@ class ToolsPanel(QMainWindow):
         self._old_canvas = None
 
         # Множество инструментов, которые показываются в панели.
-        # По умолчанию — все.
-        self._active_tools: set[str] = {t[0] for t in TOOLS}
+        # По умолчанию — все; восстанавливаем из last_session.
+        stored = get_settings().get("last_session.tools_active_tools")
+        if isinstance(stored, list) and stored:
+            self._active_tools: set[str] = set(stored) & {t[0] for t in TOOLS}
+            if not self._active_tools:
+                self._active_tools = {t[0] for t in TOOLS}
+        else:
+            self._active_tools: set[str] = {t[0] for t in TOOLS}
 
         self._buttons: dict[str, "ToolButton"] = {}
         self._group = QButtonGroup(self)
@@ -498,6 +506,8 @@ class ToolsPanel(QMainWindow):
     def set_active_tools(self, tools: set[str]) -> None:
         """Установить, какие инструменты показывать, и перестроить панель."""
         self._active_tools = set(tools)
+        # Сохраняем в last_session — восстановится при следующем старте
+        get_settings().set("last_session.tools_active_tools", sorted(self._active_tools))
         self._build_buttons()
 
     def _rebuild_combobox(self) -> None:

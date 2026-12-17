@@ -528,6 +528,14 @@ class MainWindow(QMainWindow):
                 active_submenu.addAction(act)
                 self._active_tool_actions.append((tool_id, act))
 
+        # Синхронизируем галки с восстановленным _active_tools из панели
+        active_from_panel = getattr(self.tools, "_active_tools", None)
+        if active_from_panel is not None:
+            for tid, act in self._active_tool_actions:
+                act.blockSignals(True)
+                act.setChecked(tid in active_from_panel)
+                act.blockSignals(False)
+
     # --- сетка ---
     def _set_grid_visible(self, enabled: bool) -> None:
         self.docks.set_grid_enabled(enabled)
