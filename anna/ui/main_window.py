@@ -479,31 +479,54 @@ class MainWindow(QMainWindow):
         view_menu = self._view_menu
 
         # Добавляем раздел инструментов в меню «Вид»
-        from .tools_panel import TOOLS
+        from .tools_panel import TOOLS, TOOL_GROUPS
 
         # Подменю «Инструменты панели» — выбор, какие инструменты видны в панели
         active_submenu = view_menu.addMenu("Инструменты панели")
         self._active_tool_actions: list[QAction] = []
         self._active_tool_set: set[str] = {t[0] for t in TOOLS}  # по умолчанию все
-        for tool_id, _, title, _ in TOOLS:
-            act = QAction(title, self, checkable=True)
-            act.setChecked(True)  # все включены
 
-            def _toggle_active_tool(checked, t=tool_id, a=act):
+        # Собираем все tool_id, входящие в группы
+        grouped_ids: set[str] = set()
+        for _, ids in TOOL_GROUPS:
+            grouped_ids.update(ids)
+
+        tool_map: dict[str, tuple[str, str]] = {t[0]: (t[2], t[1]) for t in TOOLS}
+
+        def _make_toggle(t_id, action):
+            def _toggle(checked, t=t_id, a=action):
                 if checked:
                     self._active_tool_set.add(t)
                 else:
                     self._active_tool_set.discard(t)
-                # Всегда хотя бы один инструмент должен оставаться
                 if not self._active_tool_set:
                     self._active_tool_set.add(t)
                     a.setChecked(True)
                     return
                 self.tools.set_active_tools(self._active_tool_set)
+            return _toggle
 
-            act.toggled.connect(_toggle_active_tool)
-            active_submenu.addAction(act)
-            self._active_tool_actions.append((tool_id, act))
+        # Сначала добавляем элементы групп в подменю
+        for group_title, ids in TOOL_GROUPS:
+            sub = active_submenu.addMenu(group_title)
+            for tool_id in ids:
+                title, glyph = tool_map.get(tool_id, (tool_id, "?"))
+                act = QAction(f"{glyph} {title}", self, checkable=True)
+                act.setChecked(True)
+                act.toggled.connect(_make_toggle(tool_id, act))
+                sub.addAction(act)
+                self._active_tool_actions.append((tool_id, act))
+
+        # Добавляем разделитель и одиночные инструменты (вне групп)
+        solo = [t for t in TOOLS if t[0] not in grouped_ids]
+        if solo:
+            active_submenu.addSeparator()
+            for tool_id, glyph, title, _ in solo:
+                act = QAction(f"{glyph} {title}", self, checkable=True)
+                act.setChecked(True)
+                act.toggled.connect(_make_toggle(tool_id, act))
+                active_submenu.addAction(act)
+                self._active_tool_actions.append((tool_id, act))
 
     # --- сетка ---
     def _set_grid_visible(self, enabled: bool) -> None:
