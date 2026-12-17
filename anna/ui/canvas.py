@@ -1271,106 +1271,59 @@ class Canvas(QWidget):
     def _flood_mask(img, sx, sy, r, g, b, a, tol):
         """Flood-fill mask (PIL) от точки (sx, sy) с порогом tol на канал.
 
-        Обход в ширину выполняется волнами на numpy: на каждой итерации
-        маска расширяется на всех ещё не помеченных соседей сразу, вместо
-        поштучного перебора пикселей в Python-очереди. Это на порядки
-        быстрее на больших областях.
+        Использует cv2.floodFill — C-реализация, O(area), без фризов.
         """
+        import cv2
         import numpy as np
 
         w, h = img.size
         if sx < 0 or sy < 0 or sx >= w or sy >= h:
             return None
-        arr = np.asarray(img.convert("RGBA"), dtype=np.int16)
-        # Пиксели, попадающие в допуск по каждому каналу.
-        near = (
-            (np.abs(arr[:, :, 0] - r) <= tol)
-            & (np.abs(arr[:, :, 1] - g) <= tol)
-            & (np.abs(arr[:, :, 2] - b) <= tol)
-            & (np.abs(arr[:, :, 3] - a) <= tol)
+        arr = np.array(img.convert("RGBA"), dtype=np.uint8)
+        # OpenCV floodFill принимает 1- или 3-канальное изображение.
+        # Конвертируем RGBA → BGR (cv2 использует BGR)
+        arr_bgr = cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR)
+        lo = (tol, tol, tol)
+        hi = (tol, tol, tol)
+        mask = np.zeros((h + 2, w + 2), dtype=np.uint8)
+        seed = (sx, sy)
+        _, _, _, _ = cv2.floodFill(
+            arr_bgr, mask, seed, (255, 255, 255),
+            lo, hi,
+            cv2.FLOODFILL_MASK_ONLY,
         )
-        if not near[sy, sx]:
-            near[sy, sx] = True
-        mask = np.zeros((h, w), dtype=bool)
-        mask[sy, sx] = True
-        prev_sum = 0
-        while True:
-            grown = mask.copy()
-            # Расширяем на 4 соседа (сдвиги) и оставляем только попадающие в допуск.
-            grown[1:, :] |= mask[:-1, :]
-            grown[:-1, :] |= mask[1:, :]
-            grown[:, 1:] |= mask[:, :-1]
-            grown[:, :-1] |= mask[:, 1:]
-            grown &= near
-            new_sum = grown.sum()
-            if new_sum == prev_sum:
-                break
-            prev_sum = new_sum
-            mask = grown
-        data = (mask.astype(np.uint8) * 255).tobytes()
+        # mask[1:-1, 1:-1] — без дополнительной рамки OpenCV
+        data = (mask[1:-1, 1:-1] * 255).tobytes()
         return PILImage.frombytes("L", (w, h), data)
 
     @staticmethod
     def _mask_to_path(mask: PILImage.Image) -> QPainterPath | None:
         """Построить QPainterPath по контуру бинарной маски (L).
 
-        Алгоритм: ищем пиксели на границе маски (сосед = 0 или край)
-        и строим полигональный путь через центры таких пикселей
-        (без сортировки — все граничные точки в порядке обхода).
+        Использует cv2.findContours. O(n) быстрее и надёжнее ручного
+        Moore-Neighbor tracing.
         """
+        import cv2
         import numpy as np
 
         arr = np.asarray(mask, dtype=np.uint8)
         if arr.max() == 0:
             return None
-        h, w = arr.shape
-        # Граница: пиксель маски, у которого хотя бы один из 4-соседей
-        # вне маски или за краем изображения.
-        sel = arr > 0
-        border = np.zeros_like(sel)
-        # Верх/низ/лево/право
-        border[1:, :] |= sel[1:, :] & ~sel[:-1, :]
-        border[:-1, :] |= sel[:-1, :] & ~sel[1:, :]
-        border[:, 1:] |= sel[:, 1:] & ~sel[:, :-1]
-        border[:, :-1] |= sel[:, :-1] & ~sel[:, 1:]
-        # Края изображения — тоже граница
-        border[0, :] |= sel[0, :]
-        border[-1, :] |= sel[-1, :]
-        border[:, 0] |= sel[:, 0]
-        border[:, -1] |= sel[:, -1]
 
-        ys, xs = np.where(border)
-        if len(xs) == 0:
+        contours, _ = cv2.findContours(arr, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        if not contours:
             return None
-
-        # Упорядочим точки: начинаем с самой левой-верхней граничной,
-        # затем жадно идём к ближайшей непосещённой.
-        # Для ускорения: precompute все точки в set.
-        pts = list(zip(xs.tolist(), ys.tolist()))
-        pts_set = set(pts)
-        # Начальная точка
-        start_idx = int(np.argmin(xs + ys * w))  # nearest top-left
-        ordered: list[tuple[int, int]] = [pts.pop(start_idx)]
-        pts_set.remove(ordered[-1])
-        pts = list(pts_set)  # пересоздаём список без удалённой точки
-        while pts:
-            cx, cy = ordered[-1]
-            # Поиск ближайшей непосещённой (среди граничных)
-            best_d = float('inf')
-            best_i = 0
-            for i, (nx, ny) in enumerate(pts):
-                d = (nx - cx) ** 2 + (ny - cy) ** 2
-                if d < best_d:
-                    best_d = d
-                    best_i = i
-            ordered.append(pts.pop(best_i))
+        # Берём самый большой по площади контур (внешняя граница маски)
+        c = max(contours, key=cv2.contourArea)
+        # c: shape (N, 1, 2) → (N, 2)
+        pts = c[:, 0, :]
+        if len(pts) < 3:
+            return None
 
         path = QPainterPath()
-        if not ordered:
-            return None
-        path.moveTo(ordered[0][0], ordered[0][1])
-        for x, y in ordered[1:]:
-            path.lineTo(x, y)
+        path.moveTo(int(pts[0, 0]), int(pts[0, 1]))
+        for i in range(1, len(pts)):
+            path.lineTo(int(pts[i, 0]), int(pts[i, 1]))
         path.closeSubpath()
         return path
 
