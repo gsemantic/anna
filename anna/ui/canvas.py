@@ -594,7 +594,7 @@ class Canvas(QWidget):
             self.selection = None
             self.update()
             return
-        if self.tool in ("select", "select_rect", "select_triangle", "select_star", "select_hexagon", "select_heart"):
+        if self.tool in ("select", "select_rect", "select_triangle", "select_star", "select_hexagon"):
             self._selecting = True
             self._sel_moved = False
             self._sel_press_screen = event.position().toPoint()
@@ -814,7 +814,7 @@ class Canvas(QWidget):
                     self.selection_path = path
                     self.update()
                     return
-            if self.tool in ("select_triangle", "select_star", "select_hexagon", "select_heart"):
+            if self.tool in ("select_triangle", "select_star", "select_hexagon"):
                 rect: QRect | None = None
                 if (
                     self._sel_moved
@@ -974,7 +974,7 @@ class Canvas(QWidget):
             r = QRect(to_screen(self._sel_start), to_screen(self._sel_end)).normalized()
             if self.tool == "select_ellipse":
                 painter.drawEllipse(r)
-            elif self.tool in ("select_triangle", "select_star", "select_hexagon", "select_heart"):
+            elif self.tool in ("select_triangle", "select_star", "select_hexagon"):
                 # Для фигур рисуем контур по прямоугольнику в пикселях документа,
                 # а затем масштабируем. Проще всего — построить путь для того же rect
                 # в координатах документа и отобразить на экран.
@@ -1123,26 +1123,6 @@ class Canvas(QWidget):
                 else:
                     path.lineTo(px, py)
             path.closeSubpath()
-            return path
-        if tool == "select_heart":
-            # Сердце: два полукруга + треугольник внизу
-            # Используем cubicTo для аппроксимации
-            # Верхняя левая дуга
-            lx = rect.left()
-            rx = rect.right()
-            ty = rect.top()
-            by = rect.bottom()
-            cw = w / 2.0  # половина ширины
-            # Левая половина сердца
-            path.moveTo(cx, by)
-            # Левая нижняя (к вершине)
-            path.cubicTo(cx * 0.5, by + h * 0.2, lx, by * 0.5 + h * 0.25, lx, ty + h * 0.4)
-            # Левая верхняя дуга
-            path.cubicTo(lx, ty - h * 0.1, cx - cw * 0.15, ty - h * 0.1, cx - cw * 0.2, ty + h * 0.15)
-            # Правая верхняя дуга
-            path.cubicTo(cx + cw * 0.15, ty - h * 0.1, rx, ty - h * 0.1, rx, ty + h * 0.4)
-            # Правая нижняя (к вершине)
-            path.cubicTo(rx, by * 0.5 + h * 0.25, cx * 1.5, by + h * 0.2, cx, by)
             return path
         return None
 

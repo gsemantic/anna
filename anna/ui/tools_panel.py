@@ -38,7 +38,6 @@ TOOLS = [
     ("select_triangle", "△", "Треугольник", None),
     ("select_star", "★", "Звезда", None),
     ("select_hexagon", "⬡", "Шестиугольник", None),
-    ("select_heart", "♥", "Сердце", None),
     ("select_lasso", "⎋", "Лассо (L)", "L"),
     ("select_poly_lasso", "⎌", "Полигональный лассо (Shift+L)", "Shift+L"),
     ("select_magic_wand", "✦", "Волшебная палочка (W)", "W"),
@@ -67,7 +66,7 @@ TOOLS = [
 # Формат: (название_подменю, [список tool_id])
 TOOL_GROUPS = [
     ("Выделение", ["select_rect", "select_ellipse", "select_triangle",
-                    "select_star", "select_hexagon", "select_heart"]),
+                    "select_star", "select_hexagon"]),
 ]
 
 BTN = 56
