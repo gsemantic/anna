@@ -7,10 +7,13 @@ from PySide6.QtWidgets import (
     QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
+    QMdiArea,
     QMdiSubWindow,
     QPushButton,
     QWidget,
 )
+
+from ..utils.logger import ui_event
 
 
 class _ResizeGrip(QWidget):
@@ -152,11 +155,21 @@ class DockWindow(QMdiSubWindow):
             self.setGeometry(clamped)
 
     def _activate(self) -> None:
-        """Сделать окно активным в MDI-области (и поднять его)."""
+        """Сделать окно активным в MDI-области (без raise_(), чтобы не
+        снимать фокус с дочерних виджетов во время клика)."""
         area = self.mdiArea()
         if area is not None:
-            area.setActiveSubWindow(self)
-        self.raise_()
+            if area.activeSubWindow() is not self:
+                ui_event("dock.activate", key=self.key, from_active=area.activeSubWindow() is not None)
+                area.setActiveSubWindow(self)
+            else:
+                # Активным окно уже является (например, клик по заголовку
+                # после клика по телу): сам QMdiSubWindow не делает его
+                # topmost. Поднимаем только в рамках MDI-стека — это не
+                # трогает топ-уровень главного/документного/тул-окон и
+                # не отбирает у них активацию.
+                ui_event("dock.raise", key=self.key)
+                self.raise_()
 
     # --- масштабирование: уголок всегда в правом нижнем углу ---
     def resizeEvent(self, event) -> None:  # noqa: N802
@@ -206,7 +219,22 @@ class DockWindow(QMdiSubWindow):
             self.showMinimized()
 
     # --- определение зоны захвата границы ---
+    # Граница — только полосы по краям, НЕ заголовок: клик по заголовку
+    # всегда начинает перетаскивание, а не ресайз. Зоны лежат в полях
+    # layout (BORDER px вокруг тела), поэтому контент панелей никогда не
+    # попадает в зону ресайза.
     def _hit_border(self, pos: QPoint) -> str | None:
+        """Режим ресайза для точки в системе DockWindow.
+
+        Точки в заголовке и теле (body) — не зона ресайза: в теле клики
+        доходят до контента панелей, а курсор — обычная стрелка. Зона
+        ресайза — только полосы BORDER px вокруг тела (полями layout).
+        """
+        if self._in_title(pos):
+            return None
+        body_geo = self.body.geometry()
+        if body_geo.contains(pos):
+            return None
         b = self.BORDER
         w, h = self.width(), self.height()
         parts: list[str] = []
@@ -222,6 +250,10 @@ class DockWindow(QMdiSubWindow):
 
     def _in_title(self, pos: QPoint) -> bool:
         return self.title_bar.geometry().contains(pos)
+
+    # Заголовок — зона перетаскивания. Полосы по краям (BORDER px) — зона
+    # ресайза. Остальная площадь (включая тело) — обычное окно: курсор стрелка,
+    # клики доходят до контента.
 
     @staticmethod
     def _cursor_for(mode: str | None) -> Qt.CursorShape:
@@ -299,9 +331,22 @@ class DockWindow(QMdiSubWindow):
             self._restore_cursor(widget)
 
     def _restore_cursor(self, widget: QWidget) -> None:
+        """Вернуть виджету обычный курсор (стрелку), сбросив «залипший» курсор ресайза.
+
+        Если курсор не сохранялся (виджет не был в зоне границы), всё равно
+        сбрасываем явно: QMdiSubWindow сам может выставить курсор ресайза у
+        краёв, и без явной стрелки он «залипал» бы на теле окна и дочерних
+        виджетах.
+        """
         original = self._cursor_saved.pop(widget, None)
         if original is not None:
             widget.setCursor(original)
+        elif widget is self:
+            widget.setCursor(self._base_cursor)
+        else:
+            # Дочерний виджет: не наследовать «залипший» курсор ресайза —
+            # ставим стрелку явно (родной курсор кнопок/списков — стрелка).
+            widget.setCursor(Qt.ArrowCursor)
 
     def leaveEvent(self, event) -> None:  # noqa: N802
         if self._resize_mode is None and self._drag_offset is None:

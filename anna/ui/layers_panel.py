@@ -15,6 +15,12 @@ from PySide6.QtWidgets import (
 )
 
 from ..images.document import ImageDocument, Layer
+from ..images.history import (
+    push_document_change,
+    snapshot_document,
+    snapshots_equal,
+)
+from ..utils.logger import ui_event
 from .clipboard import ClipData, get_clipboard, set_clipboard
 
 
@@ -118,6 +124,17 @@ class LayersPanel(QWidget):
         if self.on_change is not None:
             self.on_change()
 
+    def _history(self, doc, label: str, before) -> None:
+        """Записать структурное изменение слоёв в историю документа."""
+        if before is None or doc is None:
+            return
+        if snapshots_equal(before, snapshot_document(doc)):
+            return
+        push_document_change(doc, label, before)
+
+    def _snapshot(self, doc):
+        return snapshot_document(doc) if doc else None
+
     def refresh(self) -> None:
         self.list.blockSignals(True)
         self.list.clear()
@@ -142,6 +159,17 @@ class LayersPanel(QWidget):
             return -1
         return int(item.data(Qt.UserRole))
 
+    def _selected_layer(self, doc):
+        """Активный слой по выделению (или doc.active); None, если слоёв нет."""
+        if doc is None or not doc.layers:
+            return None
+        idx = self._current_index()
+        if not (0 <= idx < len(doc.layers)):
+            idx = doc.active
+        if not (0 <= idx < len(doc.layers)):
+            return None
+        return doc.layers[idx]
+
     def _on_row(self, row: int) -> None:
         doc = self.get_doc()
         if not doc or row < 0:
@@ -160,12 +188,9 @@ class LayersPanel(QWidget):
         if self._updating:
             return
         doc = self.get_doc()
-        if not doc:
+        layer = self._selected_layer(doc)
+        if layer is None:
             return
-        idx = self._current_index()
-        if not (0 <= idx < len(doc.layers)):
-            idx = doc.active
-        layer = doc.layers[idx]
         layer.x = self.spin_x.value()
         layer.y = self.spin_y.value()
         self._changed()
@@ -173,15 +198,14 @@ class LayersPanel(QWidget):
     def _update_spin_from_layer(self) -> None:
         """Установить значения спин-боксов из позиции активного слоя."""
         doc = self.get_doc()
-        if not doc:
-            return
-        idx = self._current_index()
-        if not (0 <= idx < len(doc.layers)):
-            idx = doc.active
-        layer = doc.layers[idx]
+        layer = self._selected_layer(doc)
+        enabled = layer is not None
+        self.spin_x.setEnabled(enabled)
+        self.spin_y.setEnabled(enabled)
         self._updating = True
-        self.spin_x.setValue(layer.x)
-        self.spin_y.setValue(layer.y)
+        if enabled:
+            self.spin_x.setValue(layer.x)
+            self.spin_y.setValue(layer.y)
         self._updating = False
 
     # --- контекстное меню ---
@@ -211,49 +235,67 @@ class LayersPanel(QWidget):
             return
         from PIL import Image
 
+        before = self._snapshot(doc)
         blank = Image.new("RGBA", (doc.width, doc.height), (0, 0, 0, 0))
         doc.add_layer(Layer(f"Слой {len(doc.layers) + 1}", blank))
         self._changed()
+        self._history(doc, "Новый слой", before)
+        ui_event("layers.added", count=len(doc.layers))
 
     def remove_layer(self) -> None:
         doc = self.get_doc()
         if not doc or len(doc.layers) <= 1:
             return
-        doc.layers.pop(doc.active)
-        doc.active = max(0, min(doc.active, len(doc.layers) - 1))
+        idx = self._current_index()
+        if not (0 <= idx < len(doc.layers)):
+            idx = doc.active
+        if not (0 <= idx < len(doc.layers)):
+            return
+        before = self._snapshot(doc)
+        doc.layers.pop(idx)
+        doc.active = max(0, min(idx, len(doc.layers) - 1))
         self._changed()
+        self._history(doc, "Удалить слой", before)
+        ui_event("layers.removed", count=len(doc.layers), removed_idx=idx, win=getattr(doc, "path", "") or "doc")
 
     def toggle_visible(self) -> None:
         doc = self.get_doc()
-        if not doc:
+        layer = self._selected_layer(doc)
+        if layer is None:
             return
-        idx = self._current_index()
-        if not (0 <= idx < len(doc.layers)):
-            idx = doc.active
-        layer = doc.layers[idx]
+        before = self._snapshot(doc)
         layer.visible = not layer.visible
         self._changed()
+        self._history(doc, "Видимость слоя", before)
+        ui_event("layers.visible_toggled", layer=layer.name, visible=layer.visible)
 
     def move_layer(self, delta: int) -> None:
-        """Переместить активный слой вверх (+1) или вниз (−1)."""
+        """Переместить слой вверх (+1) или вниз (−1).
+
+        Ориентир — выделенная строка списка, а не doc.active: клик по слою
+        делает строку выделенной, но doc.active (и панели другого документа)
+        может указывать на другой слой.
+        """
         doc = self.get_doc()
-        if not doc:
+        if not doc or not doc.layers:
             return
         idx = self._current_index()
         if not (0 <= idx < len(doc.layers)):
             idx = doc.active
+        if not (0 <= idx < len(doc.layers)):
+            return
+        before = self._snapshot(doc)
         if doc.move_layer(idx, delta):
             self._changed()
+            self._history(doc, "Порядок слоёв", before)
+            ui_event("layers.moved", from_idx=idx, delta=delta, active=doc.active, win=getattr(doc, "path", "") or "doc")
 
     def copy_layer(self) -> None:
         """Запомнить слой в глобальный буфер (со всеми параметрами)."""
         doc = self.get_doc()
-        if not doc:
+        src = self._selected_layer(doc)
+        if src is None:
             return
-        idx = self._current_index()
-        if not (0 <= idx < len(doc.layers)):
-            idx = doc.active
-        src = doc.layers[idx]
         set_clipboard(ClipData(
             name=src.name,
             image=src.image.copy(),
@@ -264,6 +306,7 @@ class LayersPanel(QWidget):
             doc_width=doc.width,
             doc_height=doc.height,
         ))
+        ui_event("layers.copied", layer=src.name)
 
     def paste_layer(self) -> None:
         """Вставить скопированный слой в текущий документ над активным.
@@ -278,6 +321,8 @@ class LayersPanel(QWidget):
         idx = self._current_index()
         if not (0 <= idx < len(doc.layers)):
             idx = doc.active
+        if not (0 <= idx < len(doc.layers)):
+            idx = -1
 
         img = clip.image.copy()
         # Масштабируем, если размер не совпадает с документом
@@ -302,26 +347,42 @@ class LayersPanel(QWidget):
             x=clip.x,
             y=clip.y,
         )
+        before = self._snapshot(doc)
         doc.layers.insert(idx + 1, new_layer)
         doc.active = idx + 1
         self._changed()
+        self._history(doc, "Вставить слой", before)
+        ui_event("layers.pasted", layer=new_layer.name, at=idx + 1)
 
     def duplicate_layer(self) -> None:
         doc = self.get_doc()
-        if not doc:
+        if not doc or not doc.layers:
             return
         idx = self._current_index()
         if not (0 <= idx < len(doc.layers)):
             idx = doc.active
+        before = self._snapshot(doc)
         if doc.duplicate_layer(idx) is not None:
             self._changed()
+            self._history(doc, "Дублировать слой", before)
+            ui_event("layers.duplicated", from_idx=idx)
 
     def merge_visible(self) -> None:
         doc = self.get_doc()
-        if doc and doc.merge_visible() is not None:
+        if not doc:
+            return
+        before = self._snapshot(doc)
+        if doc.merge_visible() is not None:
             self._changed()
+            self._history(doc, "Слить видимые", before)
+            ui_event("layers.merged_visible", count=len(doc.layers))
 
     def merge_all(self) -> None:
         doc = self.get_doc()
-        if doc and doc.merge_all() is not None:
+        if not doc:
+            return
+        before = self._snapshot(doc)
+        if doc.merge_all() is not None:
             self._changed()
+            self._history(doc, "Слить все", before)
+            ui_event("layers.merged_all", count=len(doc.layers))

@@ -7,6 +7,8 @@ from typing import Optional
 
 from PIL import Image
 
+from .history import HistoryStack
+
 
 @dataclass
 class Layer:
@@ -36,6 +38,7 @@ class ImageDocument:
     path: Optional[str] = None
     source_url: Optional[str] = None
     resolution: int = 72
+    history: HistoryStack = field(default_factory=HistoryStack, repr=False, compare=False)
 
     def add_layer(self, layer: Layer) -> None:
         self.layers.append(layer)

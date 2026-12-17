@@ -29,6 +29,7 @@ from ..ai.base import AIRequest
 from ..ai.connections import ConnectionStore
 from ..ai.history import AIHistory, HistoryEntry
 from ..ai.providers import ConnectionProvider
+from ..utils.logger import ui_event
 from ..utils.yadisk import is_yadisk_url, resolve_yadisk_url
 from .ai_connections_dialog import AIConnectionsDialog
 from .ai_history_dialog import AIHistoryDialog
@@ -418,6 +419,8 @@ class AIPanel(QWidget):
                 status="запуск",
             )
         )
+        ui_event("ai.generate_started", model=req.model, mode=self.mode.currentText(),
+                 connection=conn.name, width=req.size[0], height=req.size[1], n=req.n)
         # Запрос уходит в фоновый поток: интерфейс не замерзает даже при
         # долгом ответе или недоступном сервере.
         run_async(lambda: provider.generate(req), self._on_gen_done, self)
@@ -438,10 +441,12 @@ class AIPanel(QWidget):
         if isinstance(result, Exception):
             self.status.setText(f"Ошибка: {result}")
             self._finish_history("ошибка", str(result))
+            ui_event("ai.generate_failed", error=str(result))
             return
         if not result.ok:
             self.status.setText(f"Ошибка: {result.error}")
             self._finish_history("ошибка", str(result.error or ""))
+            ui_event("ai.generate_failed", error=result.error or "")
             return
 
         self.status.setText("Готово")
@@ -459,10 +464,12 @@ class AIPanel(QWidget):
         if not all_images:
             self.status.setText("Ошибка: нет изображений в ответе")
             self._finish_history("ошибка", "нет изображений в ответе")
+            ui_event("ai.generate_failed", error="нет изображений в ответе")
             return
 
         self._last_images = all_images
         self._finish_history("готово")
+        ui_event("ai.generate_done", count=len(all_images))
 
         if len(all_images) == 1:
             # Один вариант — сразу применяем

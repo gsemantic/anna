@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import Qt, QSize, QRect, QTimer
+from PySide6.QtCore import QEvent, QTimer, Qt, QSize, QRect, QPoint
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -22,7 +22,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QPushButton,
-    QSlider,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -37,6 +36,7 @@ TOOLS = [
     ("select_lasso", "⎋", "Лассо (L)", "L"),
     ("select_poly_lasso", "⎌", "Полигональный лассо (Shift+L)", "Shift+L"),
     ("select_magic_wand", "✦", "Волшебная палочка (W)", "W"),
+    ("crop", "✂", "Обрезка по выделению (C)", "C"),
     # Ретушь / рисование
     ("brush", "✎", "Кисть (B)", "B"),
     ("eraser", "▱", "Ластик (E)", "E"),
@@ -73,6 +73,7 @@ class _FlowWidget(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._items: list[QWidget] = []
+        self._scroll = 0
         self.setMinimumSize(BTN * MIN_PER_ROW + PAD * 2 + SP, BTN + SP + PAD * 2)
 
     def addWidget(self, w: QWidget) -> None:  # noqa: N802
@@ -88,13 +89,36 @@ class _FlowWidget(QWidget):
         n = (avail_w - PAD * 2 + SP) // step
         return max(n, MIN_PER_ROW)
 
+    def rows(self) -> int:
+        """Сколько рядов занимают кнопки при текущей ширине."""
+        per = self._per_row(self.width())
+        return max(1, math.ceil(len(self._items) / per)) if self._items else 1
+
+    def content_height(self) -> int:
+        """Высота всего потока кнопок (для определения переполнения)."""
+        return self.rows() * (BTN + SP) + PAD * 2
+
+    def max_scroll(self) -> int:
+        return max(0, self.content_height() - self.height())
+
+    def scroll_by(self, dy: int) -> int:
+        """Прокрутить поток; возвращает фактическое смещение."""
+        before = self._scroll
+        self._scroll = max(0, min(self.max_scroll(), self._scroll + dy))
+        if self._scroll != before:
+            self._relayout()
+        return self._scroll - before
+
+    def scroll(self) -> int:
+        return self._scroll
+
     def _relayout(self) -> None:
         """Разложить кнопки потоком: заполняем ряд, затем переносим вниз."""
         if not self._items:
             return
         avail = self.width()
         per = self._per_row(avail)
-        x, y = PAD, PAD // 2
+        x, y = PAD, PAD // 2 - self._scroll
         for i, item in enumerate(self._items):
             if i and i % per == 0:
                 x = PAD
@@ -104,6 +128,8 @@ class _FlowWidget(QWidget):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        # Окно уменьшили — прокрутка не должна «улетать» за предел.
+        self._scroll = max(0, min(self.max_scroll(), self._scroll))
         self._relayout()
 
     def sizeHint(self) -> QSize:  # noqa: N802
@@ -157,6 +183,75 @@ class ToolButton(QPushButton):
         )
 
 
+class _OverflowMarker(QWidget):
+    """Нижний маркер переполнения: полоса-«захват».
+
+    - Перетаскивание вверх/вниз меняет высоту окна панели (как нижняя
+      граница окна), чтобы освободить место для кнопок.
+    - Колесо / клик прокручивает поток, если кнопок больше, чем помещается.
+    """
+
+    H = 10
+
+    def __init__(self, panel: "ToolsPanel") -> None:
+        super().__init__(panel)
+        self.panel = panel
+        self.setFixedHeight(self.H)
+        self.setCursor(Qt.SizeVerCursor)
+        self.setToolTip("Потяните, чтобы изменить высоту панели")
+        self._origin: QPoint | None = None
+        self._start_size: QSize | None = None
+        self._hover = False
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        from PySide6.QtGui import QColor, QPainter
+
+        p = QPainter(self)
+        color = QColor(self.panel._marker_color)
+        color.setAlpha(220 if self._hover else 160)
+        p.fillRect(self.rect(), color)
+        # Три точки-«захвата» по центру
+        p.setBrush(QColor("#ffffff"))
+        p.setPen(Qt.NoPen)
+        cy = self.height() // 2
+        cx = self.width() // 2
+        for dx in (-8, 0, 8):
+            p.drawEllipse(cx + dx - 1, cy - 1, 3, 3)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self._origin = event.globalPosition().toPoint()
+            self._start_size = QSize(self.panel.width(), self.panel.height())
+            event.accept()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._origin is not None and self._start_size is not None:
+            delta = event.globalPosition().toPoint() - self._origin
+            h = max(self.panel.minimumHeight(), self._start_size.height() + delta.y())
+            self.panel.resize(self._start_size.width(), h)
+            event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._origin = None
+        self._start_size = None
+        event.accept()
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        # Колесо над маркером прокручивает поток кнопок.
+        self.panel.scroll_flow(-event.angleDelta().y() // 4)
+        event.accept()
+
+
 class ToolsPanel(QMainWindow):
     """Отдельное окно-панель инструментов.
 
@@ -170,6 +265,12 @@ class ToolsPanel(QMainWindow):
         # WindowStaysOnTopHint: всегда поверх главного окна.
         super().__init__(None, Qt.Tool | Qt.WindowStaysOnTopHint)
         self.setWindowTitle("Инструменты")
+        # Панель не должна забирать активацию у окна документа: show()/raise_()
+        # на Qt.Tool-окне иначе делают её активным окном, и клики по панелям
+        # «Слои»/«История» (они внутри главного окна) не доходят до виджетов.
+        # WA_ShowWithoutActivating действует и на show(), и на raise_();
+        # кнопки панели при этом остаются кликабельными.
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
 
         self._canvas = canvas  # текущий привязанный Canvas
         self._old_canvas = None
@@ -190,7 +291,18 @@ class ToolsPanel(QMainWindow):
             self._group.addButton(btn)
             self._buttons[key] = btn
             self.flow.addWidget(btn)
-        lay.addWidget(self.flow)
+        lay.addWidget(self.flow, 1)
+
+        # Маркер переполнения: виден, только когда кнопки не помещаются.
+        self._marker_color = "#4a4a4a"
+        self.overflow = _OverflowMarker(self)
+        self.overflow.hide()
+        lay.addWidget(self.overflow)
+        self._overflow_timer = QTimer(self)
+        self._overflow_timer.setSingleShot(True)
+        self._overflow_timer.setInterval(0)
+        self._overflow_timer.timeout.connect(self._update_overflow)
+        self.flow.installEventFilter(self)
 
         # Кисть / цвет
         row_aux = QHBoxLayout()
@@ -207,33 +319,13 @@ class ToolsPanel(QMainWindow):
         row_aux.addStretch(1)
         lay.addLayout(row_aux)
 
-        # Масштаб
-        row_zoom = QHBoxLayout()
-        row_zoom.addWidget(QLabel("Масштаб:"))
-        self.zoom = QSlider(Qt.Horizontal)
-        self.zoom.setRange(10, 800)
-        self.zoom.setValue(100)
-        self.zoom.setFixedWidth(140)
-        self.zoom.valueChanged.connect(self._on_zoom_changed)
-        row_zoom.addWidget(self.zoom)
-        self.zoom_lbl = QLabel("100%")
-        self.zoom.valueChanged.connect(lambda v: self.zoom_lbl.setText(f"{v}%"))
-        row_zoom.addWidget(self.zoom_lbl)
-        row_zoom.addStretch(1)
-        lay.addLayout(row_zoom)
-
-        # Комбо-список инструментов + обрезка
+        # Комбо-список инструментов
         row_bottom = QHBoxLayout()
         self.tools = QComboBox()
         self.tools.addItems([k for k, _, _, _ in TOOLS])
         self._tools_syncing = False
         self.tools.currentTextChanged.connect(self._on_tools_combobox)
         row_bottom.addWidget(self.tools)
-
-        crop_btn = QPushButton("✂ Обрезка")
-        crop_btn.setToolTip("Обрезка по выделению (Ctrl+X)")
-        crop_btn.clicked.connect(self._crop)
-        row_bottom.addWidget(crop_btn)
         row_bottom.addStretch(1)
         lay.addLayout(row_bottom)
 
@@ -246,6 +338,37 @@ class ToolsPanel(QMainWindow):
             self._sync_active(canvas.tool)
 
         self._apply_theme()
+        self._update_overflow()
+
+    # --- переполнение ---
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj is self.flow:
+            if event.type() == QEvent.Resize:
+                self._overflow_timer.start()
+            elif event.type() == QEvent.Wheel:
+                # Колесо над кнопками прокручивает поток при переполнении.
+                if self.flow.max_scroll() > 0:
+                    self.scroll_flow(-event.angleDelta().y() // 4)
+                    return True
+        return super().eventFilter(obj, event)
+
+    def scroll_flow(self, dy: int) -> None:
+        """Прокрутить поток кнопок и обновить маркер."""
+        self.flow.scroll_by(dy)
+        self._update_overflow()
+
+    def _update_overflow(self) -> None:
+        """Показать/скрыть маркер и подсказку о прокрутке."""
+        over = self.flow.max_scroll() > 0
+        self.overflow.setVisible(over)
+        if over:
+            pos, total = self.flow.scroll(), self.flow.max_scroll()
+            self.overflow.setToolTip(
+                f"Кнопки не помещаются: прокрутка {pos}/{total} px "
+                "(потяните маркер, чтобы увеличить панель)"
+            )
+            self.overflow.update()
 
     # --- привязка к холсту ---
 
@@ -307,26 +430,6 @@ class ToolsPanel(QMainWindow):
         )
         if color.isValid() and self._canvas is not None:
             self._canvas.brush_color = color
-
-    def _on_zoom_changed(self, v: int) -> None:
-        """Масштаб применяется с задержкой: при перетаскивании слайдера
-        не перерисовываем холст на каждый шаг (это дорого), а один раз
-        после остановки."""
-        self._pending_zoom = v / 100.0
-        if not hasattr(self, "_zoom_timer"):
-            self._zoom_timer = QTimer(self)
-            self._zoom_timer.setSingleShot(True)
-            self._zoom_timer.setInterval(80)
-            self._zoom_timer.timeout.connect(self._apply_pending_zoom)
-        self._zoom_timer.start()
-
-    def _apply_pending_zoom(self) -> None:
-        if self._canvas is not None:
-            self._canvas.set_zoom(self._pending_zoom)
-
-    def _crop(self) -> None:
-        if self._canvas is not None:
-            self._canvas.crop_to_selection()
 
     # --- тема ---
 

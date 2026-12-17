@@ -21,7 +21,13 @@ from PySide6.QtWidgets import QInputDialog, QMenu, QWidget
 from PIL import Image as PILImage
 
 from ..images.document import ImageDocument, Layer
+from ..images.history import (
+    push_document_change,
+    snapshot_document,
+    snapshots_equal,
+)
 from ..core.settings import get_settings
+from ..utils.logger import ui_event
 from .guides import Guide
 
 # Минимальный размер перетаскивания выделения (px экрана) и минимальный
@@ -47,6 +53,7 @@ class Canvas(QWidget):
     layerMoved = Signal()
     viewChanged = Signal()  # испущен при изменении zoom/pan (для линеек)
     guidesChanged = Signal()  # испущен при изменении списка/позиции направляющих
+    historyChanged = Signal()  # испущен после записи/отмены/повтора действия
 
     def __init__(self, document: ImageDocument | None = None) -> None:
         super().__init__()
@@ -113,6 +120,10 @@ class Canvas(QWidget):
         self._dragging_guide_idx: int = -1
         self.guides_color = QColor(90, 156, 255, 180)
         self.show_guides = True
+        # --- История: снимок перед серией изменений одного действия ---
+        self._history_before = None
+        self._history_label = ""
+        self._history_merge_key: str | None = None
         self.setMouseTracking(True)
         # Холст принимает фокус при клике: иначе QApplication.focusChanged
         # не срабатывает при переключении между окнами документов, и панель
@@ -266,6 +277,49 @@ class Canvas(QWidget):
             # Превью инструментов без готового выделения (drag, фигура, штамп)
             self._paint_tool_preview(painter)
         painter.end()
+
+    def _begin_history(self, label: str, merge_key: str | None = None) -> None:
+        """Запомнить состояние документа перед изменением (для отмены)."""
+        if not self.document:
+            return
+        self._history_before = snapshot_document(self.document)
+        self._history_label = label
+        self._history_merge_key = merge_key
+
+    def _commit_history(self) -> None:
+        """Записать в историю изменение, начатое в _begin_history."""
+        before = self._history_before
+        label = self._history_label
+        merge_key = self._history_merge_key
+        self._history_before = None
+        self._history_label = ""
+        self._history_merge_key = None
+        if before is None or not self.document:
+            return
+        if snapshots_equal(before, snapshot_document(self.document)):
+            return
+        push_document_change(self.document, label, before, merge_key)
+        self.historyChanged.emit()
+
+    def undo(self) -> bool:
+        """Отменить последнее действие (Ctrl+Z)."""
+        if not self.document or not self.document.history.undo():
+            return False
+        ui_event("canvas.undo")
+        self.clear_selection()
+        self.refresh()
+        self.historyChanged.emit()
+        return True
+
+    def redo(self) -> bool:
+        """Повторить отменённое действие (Ctrl+Shift+Z)."""
+        if not self.document or not self.document.history.redo():
+            return False
+        ui_event("canvas.redo")
+        self.clear_selection()
+        self.refresh()
+        self.historyChanged.emit()
+        return True
 
     def _to_qpixmap(self, pil_image) -> QPixmap:
         """PIL RGBA -> QPixmap с учётом текущего масштаба."""
@@ -471,12 +525,15 @@ class Canvas(QWidget):
             self.setCursor(Qt.OpenHandCursor)
         elif tool == "zoom":
             self.setCursor(Qt.PointingHandCursor)
+        elif tool == "crop":
+            self.setCursor(Qt.CrossCursor)
         elif tool == "text":
             self.setCursor(Qt.IBeamCursor)
         else:
             self.setCursor(Qt.ArrowCursor)
         self.update()
         self.toolChanged.emit(tool)
+        ui_event("canvas.tool", tool=tool, zoom=self._zoom)
 
     def _to_image_pos(self, pos: QPoint) -> QPoint:
         """Координаты клика -> координаты изображения (с учётом масштаба и смещения)."""
@@ -503,6 +560,7 @@ class Canvas(QWidget):
             return
         # Ctrl+drag — перемещение активного слоя (любой инструмент, кроме кисти/ластика)
         if event.modifiers() & Qt.ControlModifier and self.tool not in ("brush", "eraser"):
+            self._begin_history("Перемещение слоя")
             self._moving_layer = True
             self._move_start_doc = pos
             self._drag_ox = 0
@@ -519,6 +577,20 @@ class Canvas(QWidget):
             return
         if self.tool == "picker":
             self._pick_color(pos)
+            return
+        if self.tool == "crop":
+            # Есть выделение — обрезаем по нему; иначе начинаем обычное
+            # прямоугольное выделение (как select_rect), чтобы было что обрезать.
+            if self.selection is not None and not self.selection.isNull():
+                self.crop_to_selection()
+                return
+            self._selecting = True
+            self._sel_moved = False
+            self._sel_press_screen = event.position().toPoint()
+            self._sel_start = pos
+            self._sel_end = pos
+            self.selection = None
+            self.update()
             return
         if self.tool in ("select", "select_rect"):
             self._selecting = True
@@ -557,12 +629,15 @@ class Canvas(QWidget):
             self._magic_wand_select(pos)
             return
         if self.tool in ("brush", "eraser"):
+            self._begin_history("Ластик" if self.tool == "eraser" else "Кисть", merge_key="brush")
             self._drawing = True
             self._last = pos
             self._paint(pos, pos)
             return
         if self.tool == "paint_bucket":
+            self._begin_history("Заливка")
             self._flood_fill(pos)
+            self._commit_history()
             return
         if self.tool == "pen":
             self._pen_points = [pos]
@@ -584,11 +659,14 @@ class Canvas(QWidget):
                 if self._gradient_p1 is None:
                     self._gradient_p1 = pos
                 else:
+                    self._begin_history("Градиент")
                     self._apply_gradient(self._gradient_p1, pos)
+                    self._commit_history()
                     self._gradient_p1 = None
             self.update()
             return
         if self.tool == "blur":
+            self._begin_history("Размытие", merge_key="blur")
             self._drawing = True
             self._last = pos
             self._blur_paint(pos, pos)
@@ -600,10 +678,12 @@ class Canvas(QWidget):
                 self.update()
             else:
                 # Штампуем от источника к текущей позиции
+                self._begin_history("Исцеление" if self.tool == "heal" else "Штамп")
                 if self._clone_source is not None:
                     self._clone_stamp(self._clone_source, pos, heal=(self.tool == "heal"))
                 else:
                     self._clone_stamp(pos + QPoint(4, 4), pos, heal=(self.tool == "heal"))
+                self._commit_history()
             return
         if self.tool == "zoom":
             # Клик — зум к точке (в сторону увеличения)
@@ -682,6 +762,7 @@ class Canvas(QWidget):
             release_pos = event.position().toPoint()
             if not self.rect().contains(release_pos) and 0 <= idx < len(self.guides):
                 del self.guides[idx]
+                ui_event("canvas.guide_removed", index=idx)
             self._dragging_guide_idx = -1
             self.setCursor(Qt.OpenHandCursor if self.tool == "hand" else Qt.ArrowCursor)
             self.update()
@@ -693,6 +774,7 @@ class Canvas(QWidget):
                 layer = self.document.layers[self._drag_layer_idx]
                 layer.x += self._drag_ox
                 layer.y += self._drag_oy
+                ui_event("canvas.layer_moved", layer=self._drag_layer_idx, dx=self._drag_ox, dy=self._drag_oy)
             self._moving_layer = False
             self._move_start_doc = None
             self._drag_ox = 0
@@ -702,6 +784,7 @@ class Canvas(QWidget):
             self._single_pixmap = None
             self.setCursor(Qt.OpenHandCursor if self.tool == "hand" else Qt.ArrowCursor)
             self.refresh()
+            self._commit_history()
             self.layerMoved.emit()
             return
         if self._panning:
@@ -714,6 +797,7 @@ class Canvas(QWidget):
             self._last = None
             # Финальная сглаженная перерисовка после серии быстрых мазков.
             self.refresh()
+            self._commit_history()
             return
         if getattr(self, "_selecting", False):
             self._selecting = False
@@ -756,10 +840,14 @@ class Canvas(QWidget):
                 self._finish_poly_lasso()
             return
         if self.tool == "pen":
+            self._begin_history("Перо")
             self._finish_pen()
+            self._commit_history()
             return
         if self.tool == "shape":
+            self._begin_history("Фигура")
             self._finish_shape()
+            self._commit_history()
             return
         if self.tool in ("clone", "heal"):
             # Клик без Alt — уже обработан в press; здесь только сброс состояния
@@ -892,6 +980,7 @@ class Canvas(QWidget):
         r = self.selection
         if r.width() < 1 or r.height() < 1:
             return False
+        self._begin_history("Обрезка")
         self.document.crop(r)
         self.selection = None
         self.selection_path = None
@@ -899,6 +988,7 @@ class Canvas(QWidget):
         self._selecting = False
         self._pan_offset = QPoint(0, 0)
         self.refresh()
+        self._commit_history()
         return True
 
     def clear_selection(self) -> None:
@@ -1128,6 +1218,7 @@ class Canvas(QWidget):
         text, ok = QInputDialog.getText(self, "Текст", "Введите текст:")
         if not ok or not text:
             return
+        self._begin_history("Текст")
         from PIL import ImageDraw, ImageFont
 
         layer = self.document.layers[self.document.active]
@@ -1143,6 +1234,7 @@ class Canvas(QWidget):
         draw.text((x, y), text, font=font, fill=color)
         layer.image = base
         self.refresh()
+        self._commit_history()
 
     def _apply_gradient(self, p1: QPoint, p2: QPoint) -> None:
         """Линейный градиент от цвета кисти к прозрачному между двумя точками."""
@@ -1244,6 +1336,17 @@ class Canvas(QWidget):
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         if event.modifiers() & Qt.ControlModifier:
+            if event.key() == Qt.Key_Z:
+                if event.modifiers() & Qt.ShiftModifier:
+                    self.redo()
+                else:
+                    self.undo()
+                event.accept()
+                return
+            if event.key() == Qt.Key_Y:
+                self.redo()
+                event.accept()
+                return
             if event.key() in (Qt.Key_Plus, Qt.Key_Equal):
                 self.zoom_in()
                 event.accept()
@@ -1264,6 +1367,12 @@ class Canvas(QWidget):
 
     def contextMenuEvent(self, event) -> None:  # noqa: N802
         menu = QMenu(self)
+        history = self.document.history if self.document else None
+        undo_act = menu.addAction("Отменить", self.undo)
+        undo_act.setEnabled(bool(history and history.can_undo))
+        redo_act = menu.addAction("Повторить", self.redo)
+        redo_act.setEnabled(bool(history and history.can_redo))
+        menu.addSeparator()
         menu.addAction("Сбросить кисть", lambda: setattr(self, "brush_size", 8))
         menu.addAction("Масштаб 100%", lambda: self.set_zoom(1.0))
         menu.addSeparator()

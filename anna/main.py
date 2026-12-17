@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
-import sys
 import socket
+import sys
+
+from anna.utils.logger import ui_event
 
 
 def _is_already_running() -> bool:
@@ -68,11 +70,15 @@ def _create_single_instance_socket() -> socket.socket | None:
 
 
 def main() -> int:
-    from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication, QMessageBox
 
+    from anna.core.settings import get_settings
     from anna.ui.main_window import MainWindow
+    from anna.utils.logger import setup_logging
 
+    # Логирование включаем до создания QApplication: ошибки на ранней
+    # стадии (импорт, конфиг) тоже попадут в файл.
+    setup_logging(get_settings())
     # --- Предотвращение запуска второго экземпляра ---
     keep_socket = _create_single_instance_socket()
     if keep_socket is None:
@@ -90,10 +96,12 @@ def main() -> int:
     try:
         app = QApplication(sys.argv)
         app.setApplicationName("Anna Image Editor")
+        ui_event("app.starting")
         win = MainWindow()
+        ui_event("app.started")
         win.show()
-        # При старте сразу показать диалог «Новый документ» с пресетом А4.
-        QTimer.singleShot(0, win.auto_show_new_document)
+        # Диалог «Новый документ» при старте не показываем: пользователь
+        # открывает его сам (Файл → Новый документ / Вид → Холст).
         return app.exec()
     finally:
         # Закрываем сокет при выходе: второй экземпляр сможет запуститься.

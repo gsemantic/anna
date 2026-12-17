@@ -152,3 +152,35 @@ def test_set_tool_resets_state(app):
     assert canvas._gradient_p1 is None
     assert canvas._clone_source is None
     assert canvas._selecting is False
+
+
+def test_bucket_is_undoable(app):
+    canvas = make_canvas(app)
+    canvas.brush_color = QColor(0, 0, 255)
+    canvas._begin_history("Заливка")
+    canvas._flood_fill(QPoint(5, 5))
+    canvas._commit_history()
+    layer = canvas.document.layers[canvas.document.active]
+    assert layer.image.getpixel((5, 5))[:3] == (0, 0, 255)
+    assert canvas.undo() is True
+    layer = canvas.document.layers[canvas.document.active]
+    assert layer.image.getpixel((5, 5))[:3] == (255, 255, 255)
+    assert canvas.redo() is True
+    layer = canvas.document.layers[canvas.document.active]
+    assert layer.image.getpixel((5, 5))[:3] == (0, 0, 255)
+
+
+def test_crop_is_undoable(app):
+    canvas = make_canvas(app)
+    canvas.selection = QRect(0, 0, 20, 10)
+    assert canvas.crop_to_selection() is True
+    assert (canvas.document.width, canvas.document.height) == (20, 10)
+    assert canvas.undo() is True
+    assert (canvas.document.width, canvas.document.height) == (40, 30)
+
+
+def test_history_skips_noop_changes(app):
+    canvas = make_canvas(app)
+    canvas._begin_history("Ничего")
+    canvas._commit_history()
+    assert canvas.document.history.entries == []

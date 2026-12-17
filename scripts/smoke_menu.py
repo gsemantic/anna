@@ -22,6 +22,7 @@ def main() -> int:
     no_windows = "Окна" not in titles and "&Окна" not in titles
 
     has_save_state = False
+    has_tools = False
     plugins_count = 0
     for a in actions:
         text = a.text()
@@ -31,14 +32,17 @@ def main() -> int:
         if "Вид" in text:
             if any("Сохранить состояние" in i.text() for i in menu.actions()):
                 has_save_state = True
+            if any("Инструменты" in i.text() for i in menu.actions()):
+                has_tools = True
         if "Плагин" in text:
             plugins_count += 1
 
     print("Нет меню Окна:", no_windows)
     print("Сохранить состояние в Вид:", has_save_state)
+    print("Инструменты в Вид:", has_tools)
     print("Меню Плагины (<=1):", plugins_count <= 1)
 
-    ok = no_windows and has_save_state and plugins_count <= 1
+    ok = no_windows and has_save_state and has_tools and plugins_count <= 1
     print("Меню корректно:", ok)
     return 0 if ok else 1
 

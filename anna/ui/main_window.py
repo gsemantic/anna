@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 
 from ..ai.providers import fetch_image
 from ..utils.yadisk import is_yadisk_url, resolve_yadisk_url
+from ..utils.logger import ui_event
 from ..core.events import bus
 from ..core.plugins import PluginContext, plugin_registry
 from ..core.profiles import get_profile_manager
@@ -44,6 +45,7 @@ from .ai_worker import run_async
 from .canvas import Canvas
 from .dock_manager import DockManager
 from .layers_panel import LayersPanel
+from .history_panel import HistoryPanel
 from .save_dialog import SaveOptionsDialog, ask_save_target
 from .themes import get_theme, theme_names, register_theme, Theme
 from .tools_panel import ToolsPanel
@@ -143,9 +145,10 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("Anna Image Editor")
-        self.resize(1280, 800)
-
         self.settings = get_settings()
+        # Позиция/размер главного окна переживают перезапуск
+        # (last_session.main_window). Без сохранённых данных — 1280x800.
+        self._restore_main_window()
         self.profiles = get_profile_manager()
         self.doc: ImageDocument | None = None
         self.theme = get_theme(self.settings.get("theme", "light"))
@@ -155,6 +158,9 @@ class MainWindow(QMainWindow):
         self._doc_windows: list[tuple] = []
         self._last_image_window: ImageWindow | None = None
         self._active_image_window: ImageWindow | None = None
+        # Приложение закрывается: дочерние панели могут быть уже удалены Qt,
+        # поэтому отложенные сигналы destroyed больше не трогают панели.
+        self._closing = False
 
         self.workspace = _Workspace(self)
         self.setCentralWidget(self.workspace)
@@ -168,11 +174,13 @@ class MainWindow(QMainWindow):
         self.tools = ToolsPanel(self.canvas)
         self.tools.show()
         self.layers = LayersPanel(lambda: self._active_doc(), self._on_layers_changed)
+        self.history = HistoryPanel(lambda: self._active_doc(), self._on_history_changed)
         self.ai = AIPanel(lambda: self.doc, self._on_ai_result)
 
         # Добавляем слоевые операции в контекстное меню холста
         self.canvas.context_menu_builder = self._canvas_context_menu
         self.canvas.layerMoved.connect(lambda: self.layers.refresh())
+        self.canvas.historyChanged.connect(self._on_canvas_history_changed)
 
         self._build_docks()
         self._build_menu()
@@ -192,8 +200,12 @@ class MainWindow(QMainWindow):
             self._layout_restored = True
         else:
             self._default_layout()
+        # Геометрию/видимость панели инструментов восстанавливаем после
+        # раскладки: в профиле и настройках она лежит в last_session.tools_window.
+        self._restore_tools_window()
 
         self.workspace.installEventFilter(self)
+        self.tools.installEventFilter(self)
         # Единственный источник истины о фокусе: какое окно (документа или
         # главное) реально активно. Не полагаемся на ImageWindow.activated,
         # который приходит только при ActivationChange и пропускает часть
@@ -201,7 +213,12 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         if app is not None:
             app.focusChanged.connect(self._on_focus_changed)
+        # Флаг: последний фокус пришёл из нашего ImageWindow.
+        # Используется в changeEvent, чтобы не поднимать ImageWindow поверх
+        # главного окна, когда пользователь просто переключился на док внутри
+        # главного окна, а не вернулся из внешнего приложения.
         bus.emit("app.started")
+        ui_event("mainwindow.ready", theme=self.theme.name, profile=active)
 
     # --- дочерние окна ---
     def _build_docks(self) -> None:
@@ -209,6 +226,7 @@ class MainWindow(QMainWindow):
         # self.tools — отдельное QMainWindow (Qt.Tool + StaysOnTop):
         # не добавляется в DockManager, управляется вручную.
         self.docks.add("layers", "Слои", self.layers)
+        self.docks.add("history", "История", self.history)
         self.docks.add("ai", "AI", self.ai)
 
     def _connect_docks(self) -> None:
@@ -236,12 +254,15 @@ class MainWindow(QMainWindow):
         # рядом с окном документа при первом запуске.
         self.tools.setGeometry(QRect(20, 20, 560, 420))
         layers_win = self.docks.windows.get("layers")
+        history_win = self.docks.windows.get("history")
         ai_win = self.docks.windows.get("ai")
         if layers_win is not None:
-            layers_win.setGeometry(QRect(660, 20, 340, 200))
+            layers_win.setGeometry(QRect(660, 20, 340, 180))
+        if history_win is not None:
+            history_win.setGeometry(QRect(660, 220, 340, 180))
         if ai_win is not None:
-            ai_win.setGeometry(QRect(660, 240, 340, 340))
-        placed = {"layers", "ai"}
+            ai_win.setGeometry(QRect(660, 420, 340, 300))
+        placed = {"layers", "history", "ai"}
         extras = [w for k, w in self.docks.windows.items() if k not in placed]
         if extras:
             x, y = 20, 600
@@ -262,6 +283,11 @@ class MainWindow(QMainWindow):
             if win.property("was_visible"):
                 win.set_user_visible(True)
                 win.raise_()
+        # Панель инструментов разворачивается из свёрнутого главного окна так же,
+        # как доки: раньше Qt.Tool-окно просто пропадало.
+        if self.tools.property("was_visible"):
+            self.tools.show()
+            self.tools.raise_()
         if not getattr(self, "_layout_restored", False):
             self._default_layout()
 
@@ -270,33 +296,24 @@ class MainWindow(QMainWindow):
         if state_changed and self.isMinimized():
             for win in self.docks.windows.values():
                 win.setProperty("was_visible", win.user_visible)
+            self.tools.setProperty("was_visible", self.tools.isVisible())
         super().changeEvent(event)
         if state_changed:
             self._sync_fullscreen_action()
             if not self.isMinimized():
                 QTimer.singleShot(0, self._restore_children)
-        # Когда пользователь переходит на документное окно, WM возвращает
-        # активацию главному окну и может поднять его поверх. Поднимаем активное
-        # ImageWindow обратно — но только один раз на переход, чтобы не вступить
-        # в конкуренцию за фокус.
-        elif event.type() == QEvent.ActivationChange and self.isActiveWindow():
-            if not getattr(self, "_last_was_active", False):
-                self._raise_active_image_windows()
-            self._last_was_active = True
-        elif event.type() == QEvent.ActivationChange and not self.isActiveWindow():
-            self._last_was_active = False
-            if not self.isMinimized():
-                QTimer.singleShot(0, self._restore_children)
     # --- полноэкранный режим (F11) ---
     def toggle_fullscreen(self) -> None:
         """Переключить полноэкранный режим (F11)."""
-        if self.isFullScreen():
-            self.showNormal()
-            self.statusBar().showMessage("Из полноэкранного режима", 2000)
+        entering = not self.isFullScreen()
+        if entering:
+            ui_event("ui.fullscreen_enter", win="main")
         else:
-            self.showFullScreen()
-            self.statusBar().showMessage("Полноэкранный режим (F11 — вернуть)", 2000)
+            ui_event("ui.fullscreen_exit", win="main")
+        self.showFullScreen() if entering else self.showNormal()
+        self.statusBar().showMessage("Полноэкранный режим (F11 — вернуть)" if entering else "Из полноэкранного режима", 2000)
         self._sync_fullscreen_action()
+        ui_event("ui.fullscreen", entering=entering)
 
     def _sync_fullscreen_action(self) -> None:
         """Обновить галочку пункта меню для полноэкранного режима."""
@@ -313,6 +330,12 @@ class MainWindow(QMainWindow):
         docks = getattr(self, "docks", None)
         if docks is not None:
             docks.set_body_opacity(self.theme.body_opacity)
+        # Панель инструментов — отдельное окно: QSS главного окна на неё не
+        # действует, поэтому применяем тему и к ней (фон при старте светлый).
+        tools = getattr(self, "tools", None)
+        if tools is not None:
+            tools.setStyleSheet(self.theme.qss())
+            tools.apply_theme(self.theme)
 
     def set_theme(self, name: str) -> None:
         self.theme = get_theme(name)
@@ -327,9 +350,6 @@ class MainWindow(QMainWindow):
         # Отдельные окна документов используют то же оформление.
         for win in getattr(self, "_image_windows", []):
             win.apply_theme(self.theme)
-        # Панель инструментов — отдельное окно, применяем тему
-        self.tools.setStyleSheet(self.theme.qss())
-        self.tools.apply_theme(self.theme)
 
     # --- меню ---
     def _build_menu(self) -> None:
@@ -347,6 +367,7 @@ class MainWindow(QMainWindow):
         file_menu.addAction("Выход", self.close, "Ctrl+Q")
 
         view_menu = mb.addMenu("&Вид")
+        view_menu.setObjectName("viewMenu")
         self._view_menu = view_menu
         for key, win in self.docks.windows.items():
             # Пустой холст не показываем переключателем: вместо него пункт
@@ -358,6 +379,14 @@ class MainWindow(QMainWindow):
         canvas_menu_act = QAction("&Холст", self)
         canvas_menu_act.triggered.connect(self.open_canvas_with_document)
         view_menu.addAction(canvas_menu_act)
+        # Панель инструментов — отдельное окно (не док), поэтому пункт меню
+        # заводим вручную: иначе после закрытия окна его было не вернуть.
+        tools_act = QAction("&Инструменты", self, checkable=True)
+        tools_act.setShortcut(QKeySequence("Ctrl+T"))
+        tools_act.setChecked(self.tools.isVisible())
+        tools_act.toggled.connect(self._toggle_tools_window)
+        view_menu.addAction(tools_act)
+        self._tools_action = tools_act
         view_menu.addSeparator()
         view_menu.addAction("Разложить по сетке", self.docks.arrange_grid)
         view_menu.addAction("Сохранить состояние", self._save_layout)
@@ -414,6 +443,11 @@ class MainWindow(QMainWindow):
             theme_menu.addAction(act)
             self._theme_actions[name] = act
 
+        edit_menu = mb.addMenu("&Правка")
+        self._undo_act = edit_menu.addAction("Отменить", self._undo, "Ctrl+Z")
+        self._redo_act = edit_menu.addAction("Повторить", self._redo, "Ctrl+Shift+Z")
+        self._sync_history_actions()
+
         layers_menu = mb.addMenu("С&лои")
         layers_menu.addAction("Новый слой", self.layers.add_layer, "Ctrl+Shift+N")
         layers_menu.addAction("Дублировать слой", self.layers.duplicate_layer, "Ctrl+J")
@@ -439,10 +473,9 @@ class MainWindow(QMainWindow):
         tools_menu = mb.addMenu("Инстру&менты")
         tools_menu.menuAction().setVisible(False)
 
-        view_menu = self.menuBar().findChild(type(self.menuBar()), "viewMenu")
-        if view_menu is None:
-            view_menu = self.menuBar().addMenu("&Вид")
-            view_menu.setObjectName("viewMenu")
+        # Меню «Вид» уже создано выше: раньше здесь его искали как QMenuBar
+        # среди детей menuBar, не находили и добавляли второе меню «Вид».
+        view_menu = self._view_menu
 
         # Добавляем раздел инструментов в меню «Вид»
         from .tools_panel import TOOLS
@@ -541,12 +574,21 @@ class MainWindow(QMainWindow):
         Панель слоёв следует за последним активным окном с документом.
         Если окна закрыты — возвращаем встроенный документ (self.doc).
         """
-        win = getattr(self, "_active_image_window", None)
-        if win is not None and win.doc is not None and win.isVisible():
-            return win.doc
-        win = getattr(self, "_last_image_window", None)
-        if win is not None and win.doc is not None and win.isVisible():
-            return win.doc
+        active = getattr(self, "_active_image_window", None)
+        last = getattr(self, "_last_image_window", None)
+        fallback_reason = ""
+        if active is not None:
+            doc = active.doc
+            if doc is not None and active.isVisible():
+                return doc
+            fallback_reason = f"active_win={'no_doc' if doc is None else 'hidden'}"
+        if last is not None and last is not active:
+            doc = last.doc
+            if doc is not None and last.isVisible():
+                return doc
+            fallback_reason = f"{fallback_reason}+last_win={'no_doc' if doc is None else 'hidden'}"
+        if fallback_reason:
+            ui_event("focus.fallback_main", reason=fallback_reason)
         return self.doc
 
     def _build_zoom_shortcuts(self) -> None:
@@ -566,6 +608,33 @@ class MainWindow(QMainWindow):
         if self.canvas is not None:
             self.canvas.zoom_out()
 
+    # --- история ---
+    def _active_canvas(self):
+        """Холст активного окна документа (или встроенный)."""
+        win = getattr(self, "_active_image_window", None) or getattr(self, "_last_image_window", None)
+        if win is not None and getattr(win, "canvas", None) is not None and win.doc is not None:
+            return win.canvas
+        return self.canvas
+
+    def _sync_history_actions(self) -> None:
+        """Включить «Отменить/Повторить» по состоянию истории активного документа."""
+        doc = self._active_doc()
+        history = doc.history if doc is not None else None
+        if getattr(self, "_undo_act", None) is not None:
+            self._undo_act.setEnabled(bool(history and history.can_undo))
+        if getattr(self, "_redo_act", None) is not None:
+            self._redo_act.setEnabled(bool(history and history.can_redo))
+
+    def _undo(self) -> None:
+        canvas = self._active_canvas()
+        if canvas is not None and canvas.undo():
+            self._on_history_changed()
+
+    def _redo(self) -> None:
+        canvas = self._active_canvas()
+        if canvas is not None and canvas.redo():
+            self._on_history_changed()
+
     # --- слои ---
     def _on_layers_changed(self) -> None:
         """После правки слоёв перерисовать холст."""
@@ -574,6 +643,39 @@ class MainWindow(QMainWindow):
             win.canvas.refresh()
         if self.canvas is not None:
             self.canvas.refresh()
+        if getattr(self, "history", None) is not None:
+            self.history.refresh()
+        self._sync_history_actions()
+
+    def _on_canvas_history_changed(self, win=None) -> None:
+        """Холст изменил историю: обновить панель, меню и слои.
+
+        Для окна документа обновляем панели, только если оно активное:
+        рисование в неактивном окне не должно перебивать чужую историю.
+        """
+        if self._closing:
+            return
+        active = getattr(self, "_active_image_window", None) or getattr(
+            self, "_last_image_window", None
+        )
+        if win is not None and active is not None and win is not active:
+            return
+        if getattr(self, "history", None) is not None:
+            self.history.refresh()
+        if getattr(self, "layers", None) is not None:
+            self.layers.refresh()
+        self._sync_history_actions()
+
+    def _on_history_changed(self) -> None:
+        """После отмены/повтора перерисовать холст и список слоёв."""
+        win = getattr(self, "_active_image_window", None) or getattr(self, "_last_image_window", None)
+        if win is not None and win.doc is not None:
+            win.canvas.refresh()
+        if self.canvas is not None:
+            self.canvas.refresh()
+        if getattr(self, "layers", None) is not None:
+            self.layers.refresh()
+        self._sync_history_actions()
 
     def _canvas_context_menu(self, menu) -> None:
         """Дополнить контекстное меню холста операциями со слоями."""
@@ -610,8 +712,9 @@ class MainWindow(QMainWindow):
         act = QAction(self._dock_title(win, key), self, checkable=True)
         act.setChecked(win.isVisible())
 
-        def _toggle(checked, w=win):
+        def _toggle(checked, w=win, k=key):
             w.set_user_visible(checked)
+            ui_event("dock.visible", dock=k, visible=checked)
 
         act.toggled.connect(_toggle)
         menu.addAction(act)
@@ -648,6 +751,14 @@ class MainWindow(QMainWindow):
             self._active_image_window = self._image_windows[-1] if self._image_windows else None
         if win is self._last_image_window:
             self._last_image_window = self._image_windows[-1] if self._image_windows else None
+        if self._closing:
+            return
+        ui_event("focus.image_window_closed", active=self._active_image_window.doc.path if self._active_image_window and self._active_image_window.doc else None)
+        # Панель истории отписывается от документа закрытого окна: refresh
+        # перепривязывает её к текущему активному документу.
+        if getattr(self, "history", None) is not None:
+            self.history.refresh()
+            self._sync_history_actions()
 
     def _save_last_image_window_geometry(self) -> None:
         """Сохранить последнюю позицию/размер окна с документом.
@@ -713,6 +824,7 @@ class MainWindow(QMainWindow):
         # Контекстное меню со слоевыми операциями для холста этого окна
         win.canvas.context_menu_builder = self._canvas_context_menu
         win.canvas.layerMoved.connect(lambda: self.layers.refresh())
+        win.canvas.historyChanged.connect(lambda w=win: self._on_canvas_history_changed(w))
         # Синхронизируем состояние сетки с главным окном
         win.canvas.show_grid = self.docks.grid_on
         win.canvas.set_grid_color(QColor(self.theme.grid))
@@ -746,20 +858,64 @@ class MainWindow(QMainWindow):
         # Поднимаем все окна холстов, чтобы новое оказалось поверх остальных,
         # а предшественники не провалились под главное окно.
         self._raise_active_image_windows()
+        # Wayland/GNOME: повтор через 50 мс — WM применяет stacking
+        # после ActivationChange с задержкой, singleShot(0) не хватает.
+        QTimer.singleShot(50, self._raise_active_image_windows)
         win.raise_()
-        # Обновляем панель слоёв для нового документа
+        # Обновляем панели слоёв и истории для нового документа
         self.layers.refresh()
+        self.history.refresh()
 
     def _on_image_window_activated(self, win: ImageWindow) -> None:
         """Окно документа получило фокус — переключаем панели на него."""
         self._active_image_window = win
+        doc = win.doc
+        path = getattr(doc, "path", "") or "doc"
+        if path != getattr(self, "_last_focus_log_win", ""):
+            ui_event(
+                "focus.image_window",
+                win=path,
+                layers=len(doc.layers) if doc else 0,
+                active_layer=doc.active if doc else -1,
+            )
+            self._last_focus_log_win = path
+        else:
+            # Окно то же самое, но активация повторилась (например, клик
+            # по уже активному окну) — фиксируем повторное событие без
+            # дублирования полей слоя, чтобы лог не разрастался.
+            ui_event("focus.image_window.repeat", win=path)
+        self._dump_focus_stack("image_window.activated")
+        if self._closing:
+            return
         self.layers.refresh()
+        self.history.refresh()
+        self._sync_history_actions()
         # Панель инструментов привязывается к активному холсту
         if win.canvas is not None:
             self.tools.set_canvas(win.canvas)
-        # Окно инструментов остаётся поверх ImageWindow:
-        # поднимаем его, чтобы не провалилось под документное окно.
-        self.tools.raise_()
+        # НЕ поднимаем окно инструментов здесь: raise_() на Qt.Tool-окне делает
+        # его активным и отбирает фокус у окна документа, из-за чего клики по
+        # панелям «Слои»/«История» не доходят. WindowStaysOnTopHint и так
+        # держит панель поверх окна документа.
+
+    def _dump_focus_stack(self, reason: str) -> None:
+        """Снять «снимок» стека топ-окон и MDI-стека — для диагностики
+        того, почему доки/документы не выходят на первый план.
+
+        Пишется в лог как одно событие (focus.stack) с полями:
+        ``top`` — порядок top-level окон по stack (WM-порядок, сверху вниз),
+        ``mdi`` — порядок подокон внутри MDI-области (снизу вверх, как
+        QMdiArea.subWindowList(StackingOrder)).
+        """
+        app = QApplication.instance()
+        top = [w.objectName() or w.windowTitle() for w in app.topLevelWidgets()]
+        mdi = []
+        area = self.docks.area
+        if area is not None:
+            from PySide6.QtWidgets import QMdiArea as _Area
+            rev = {id(w): k for k, w in self.docks.windows.items()}
+            mdi = [rev.get(id(w), "?") for w in area.subWindowList(_Area.StackingOrder)]
+        ui_event("focus.stack", reason=reason, top=top, mdi=mdi)
 
     def _on_focus_changed(self, old, new) -> None:
         """Реальный фокус сменился: определить активное окно документа.
@@ -781,10 +937,30 @@ class MainWindow(QMainWindow):
         # Фокус ушёл в главное окно или его панели: панель инструментов
         # возвращаем к холсту последнего активного документа, чтобы кнопки
         # не оставались привязанными к «чужому» холсту.
+        try:
+            old_win = old.window() if old is not None else None
+        except RuntimeError:
+            old_win = None
         if win is self:
             last = getattr(self, "_active_image_window", None)
             if last is not None and last.isVisible() and last.canvas is not None:
                 self.tools.set_canvas(last.canvas)
+            # Фокус сменился с документа на главное окно: снимаем снимок
+            # стека — именно в такие моменты видно, кто наверху (тул-панель,
+            # главное окно или док).
+            self._dump_focus_stack("focus.main")
+        elif win is not None:
+            # Фокус на дочернем виджет (док, холст, тул-панель): фиксируем
+            # виджет и его top-level окно.
+            try:
+                owner = win.window()
+            except RuntimeError:
+                owner = None
+            ui_event(
+                "focus.child",
+                widget=f"{new.metaObject().className()}.{new.objectName()}",
+                owner=f"{owner.metaObject().className()}.{owner.objectName()}" if owner is not None else None,
+            )
 
     def _on_image_window_closed(self, win: ImageWindow) -> None:
         """Сохранить геометрию закрываемого окна с документом."""
@@ -800,12 +976,16 @@ class MainWindow(QMainWindow):
         # следующее окно (или на встроенный документ).
         if was_active:
             self.layers.refresh()
+            self.history.refresh()
+            self._sync_history_actions()
 
     # --- файлы ---
     def new_document(self, default_preset: str | None = None) -> None:
         """Создать новый документ в отдельном окне (не прячется под главным)."""
+        ui_event("ui.menu", action="File.NewDocument", preset=default_preset)
         dlg = NewDocumentDialog(self, default_preset=default_preset)
         if dlg.exec() != NewDocumentDialog.Accepted:
+            ui_event("ui.menu_cancel", action="File.NewDocument")
             return
         doc = dlg.create_document()
         # Parent — главное окно: Qt держит окно документа над родителем
@@ -813,10 +993,6 @@ class MainWindow(QMainWindow):
         win = ImageWindow(doc, self.theme, parent=self)
         self._show_image_window(win, "Anna — новый документ")
         self.layers.refresh()
-
-    def auto_show_new_document(self) -> None:
-        """При старте: показать диалог «Новый документ» с пресетом А4 (300 dpi)."""
-        self.new_document(default_preset="A4 (300 dpi)")
 
     def open_canvas_with_document(self) -> None:
         """Открыть окно холста с документом.
@@ -850,14 +1026,17 @@ class MainWindow(QMainWindow):
 
         Если отдельное окно с документом ещё не открыто, создаём его.
         """
+        ui_event("ui.menu", action="File.Open")
         path, _ = QFileDialog.getOpenFileName(
             self, "Открыть", "", file_dialog_filter()
         )
         if not path:
+            ui_event("ui.menu_cancel", action="File.Open")
             return
         try:
             img = load_image(path)
         except Exception as exc:
+            ui_event("ui.error", action="File.Open", path=path, error=str(exc))
             QMessageBox.critical(self, "Ошибка", str(exc))
             return
         from ..images.document import Layer
@@ -868,13 +1047,18 @@ class MainWindow(QMainWindow):
             win = ImageWindow(doc, self.theme, parent=self)
             self._show_image_window(win, f"Anna — {path.rsplit('/', 1)[-1]}")
             self.layers.refresh()
+            ui_event("document.opened", path=path, mode="new_window")
             self.statusBar().showMessage(f"Открыт документ: {Path(path).name}", 3000)
             return
         name = Path(path).stem
         win.doc.add_layer(Layer(name, img.convert("RGBA")))
         win.canvas.refresh()
         self.layers.refresh()
-        self._raise_active_image_windows()
+        # После закрытия модального QFileDialog MainWindow может перекрыть
+        # окно документа — поднимаем его обратно.
+        win.raise_()
+        win.activateWindow()
+        ui_event("document.opened", path=path, mode="layer", layer=name)
         self.statusBar().showMessage(f"Добавлен слой: {name}", 3000)
 
     def _raise_active_image_windows(self) -> None:
@@ -883,19 +1067,25 @@ class MainWindow(QMainWindow):
         При активации нового окна документа предыдущие не должны проваливаться
         под главное окно — поднимаем их все.
         """
+        count = 0
         for win in getattr(self, "_image_windows", []):
             if win.isVisible():
                 win.raise_()
+                count += 1
+        ui_event("dock.raise_image_windows", count=count)
 
     def open_file_in_new_window(self) -> None:
+        ui_event("ui.menu", action="File.OpenInNewWindow")
         path, _ = QFileDialog.getOpenFileName(
             self, "Открыть в новом окне", "", file_dialog_filter()
         )
         if not path:
+            ui_event("ui.menu_cancel", action="File.OpenInNewWindow")
             return
         try:
             img = load_image(path)
         except Exception as exc:
+            ui_event("ui.error", action="File.OpenInNewWindow", path=path, error=str(exc))
             QMessageBox.critical(self, "Ошибка", str(exc))
             return
         from ..images.document import ImageDocument
@@ -903,17 +1093,21 @@ class MainWindow(QMainWindow):
         # Parent — главное окно: окно документа остаётся над ним (transient).
         win = ImageWindow(doc, self.theme, parent=self)
         self._show_image_window(win, f"Anna — {path.rsplit('/', 1)[-1]}")
+        ui_event("document.opened", path=path, mode="new_window")
 
     def open_file_as_layer(self) -> None:
         """Добавить изображение как новый слой в текущий документ."""
+        ui_event("ui.menu", action="File.OpenAsLayer")
         path, _ = QFileDialog.getOpenFileName(
             self, "Добавить как слой", "", file_dialog_filter()
         )
         if not path:
+            ui_event("ui.menu_cancel", action="File.OpenAsLayer")
             return
         try:
             img = load_image(path)
         except Exception as exc:
+            ui_event("ui.error", action="File.OpenAsLayer", path=path, error=str(exc))
             QMessageBox.critical(self, "Ошибка", str(exc))
             return
         if self.doc is None:
@@ -943,6 +1137,7 @@ class MainWindow(QMainWindow):
         https://disk.yandex.ru/i/... преобразуется в прямую ссылку
         на скачивание через API Яндекс.Диска.
         """
+        ui_event("ui.menu", action="File.OpenUrl")
         dialog = QDialog(self)
         dialog.setWindowTitle("Открыть по URL")
         lay = QVBoxLayout(dialog)
@@ -1009,6 +1204,7 @@ class MainWindow(QMainWindow):
         """Изображение по URL загружено: добавляется как новый слой."""
         url, img, err = result
         if img is None:
+            ui_event("ui.error", action="Url.Load", url=url, error=err)
             self.statusBar().showMessage("Не удалось открыть по URL", 5000)
             QMessageBox.warning(self, "Открыть по URL", err)
             return
@@ -1028,11 +1224,14 @@ class MainWindow(QMainWindow):
         self._save_format = ext.upper() if ext in known else "PNG"
         self._save_options = {}
         bus.emit("document.opened", path=url)
+        ui_event("document.opened_url", url=url, layer=name, fmt=self._save_format)
         self.statusBar().showMessage(f"Открыто по URL: {url}", 3000)
 
     def save_file(self) -> None:
         """Сохранить в текущий файл; для нового файла — как «Сохранить как»."""
+        ui_event("ui.menu", action="File.Save")
         if not self.doc:
+            ui_event("ui.menu_cancel", action="File.Save", reason="no_doc")
             return
         if not self.doc.path:
             self.save_file_as()
@@ -1044,15 +1243,20 @@ class MainWindow(QMainWindow):
                 self._save_format,
                 self._save_options,
             )
+            ui_event("document.saved", path=self.doc.path, fmt=self._save_format)
         except Exception as exc:
+            ui_event("ui.error", action="File.Save", path=self.doc.path, error=str(exc))
             QMessageBox.critical(self, "Ошибка", str(exc))
 
     def save_file_as(self) -> None:
+        ui_event("ui.menu", action="File.SaveAs")
         if not self.doc:
+            ui_event("ui.menu_cancel", action="File.SaveAs", reason="no_doc")
             return
         start = self.doc.path or ""
         result = ask_save_target(self, "Сохранить как", start, self._save_format)
         if result is None:
+            ui_event("ui.menu_cancel", action="File.SaveAs")
             return
         path, fmt, options = result
         try:
@@ -1060,8 +1264,10 @@ class MainWindow(QMainWindow):
             self.doc.path = path
             self._save_format = fmt
             self._save_options = options
+            ui_event("document.saved", path=path, fmt=fmt)
             self.statusBar().showMessage(f"Сохранено: {path} ({fmt})", 4000)
         except Exception as exc:
+            ui_event("ui.error", action="File.SaveAs", path=path, error=str(exc))
             QMessageBox.critical(self, "Ошибка", str(exc))
 
     def save_options_dialog(self) -> None:
@@ -1076,9 +1282,129 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Параметры {fmt} обновлены", 3000)
 
     # --- профили / раскладка ---
+    # --- окно инструментов ---
+    def _toggle_tools_window(self, visible: bool) -> None:
+        """Показать/скрыть панель инструментов из меню «Вид»."""
+        if visible:
+            self.tools.show()
+            self.tools.raise_()
+        else:
+            self.tools.hide()
+        ui_event("ui.tools_window", visible=visible)
+
+    def _sync_tools_action(self) -> None:
+        """Отметить пункт меню по факту видимости панели инструментов."""
+        act = getattr(self, "_tools_action", None)
+        if act is None:
+            return
+        act.blockSignals(True)
+        act.setChecked(self.tools.isVisible())
+        act.blockSignals(False)
+
+    def _save_tools_window(self) -> None:
+        """Сохранить позицию/размер и видимость панели инструментов."""
+        g = self.tools.geometry()
+        self.settings.set(
+            "last_session.tools_window",
+            {
+                "x": g.x(),
+                "y": g.y(),
+                "w": g.width(),
+                "h": g.height(),
+                "visible": self.tools.isVisible(),
+            },
+        )
+        self.settings.save()
+
+    def _restore_tools_window(self) -> None:
+        """Восстановить позицию/размер и видимость панели инструментов."""
+        data = self.settings.get("last_session.tools_window")
+        if not isinstance(data, dict):
+            return
+        try:
+            x = int(data.get("x", 20))
+            y = int(data.get("y", 20))
+            w = int(data.get("w", 560))
+            h = int(data.get("h", 420))
+        except (TypeError, ValueError):
+            return
+        w = max(120, min(w, 4096))
+        h = max(120, min(h, 4096))
+        # Не выпускать панель за пределы экрана (как у окна документа).
+        screen = QApplication.screenAt(QPoint(x, y))
+        if screen is None:
+            screen = QApplication.screens()[0] if QApplication.screens() else None
+        if screen is not None:
+            area = screen.availableGeometry()
+            x = max(area.x(), min(x, area.right() - w + 1))
+            y = max(area.y(), min(y, area.bottom() - h + 1))
+        self.tools.setGeometry(QRect(x, y, w, h))
+        if data.get("visible", True):
+            self.tools.show()
+        else:
+            self.tools.hide()
+        self._sync_tools_action()
+
+    # --- главное окно ---
+    def _save_main_window(self) -> None:
+        """Сохранить позицию/размер главного окна (и то, что оно развёрнуто).
+
+        Берём normalGeometry(): когда окно развёрнуто, geometry() — это весь
+        экран, и после перезапуска окно встало бы развёрнутым без сохранения
+        нормального размера.
+        """
+        normal = self.normalGeometry()
+        # normalGeometry()/geometry() — клиентская область, а move() задаёт
+        # позицию рамки: храним координаты рамки, как для окон документа.
+        margin = self.geometry().topLeft() - self.frameGeometry().topLeft()
+        self.settings.set(
+            "last_session.main_window",
+            {
+                "x": normal.x() - margin.x(),
+                "y": normal.y() - margin.y(),
+                "w": normal.width(),
+                "h": normal.height(),
+                "maximized": self.isMaximized(),
+            },
+        )
+        self.settings.save()
+
+    def _restore_main_window(self) -> None:
+        """Применить сохранённые позицию/размер главного окна."""
+        data = self.settings.get("last_session.main_window")
+        if not isinstance(data, dict):
+            self.resize(1280, 800)
+            return
+        try:
+            x = int(data.get("x", 0))
+            y = int(data.get("y", 0))
+            w = int(data.get("w", 1280))
+            h = int(data.get("h", 800))
+        except (TypeError, ValueError):
+            self.resize(1280, 800)
+            return
+        w = max(320, min(w, 8192))
+        h = max(240, min(h, 8192))
+        # Окно не должно оказаться за пределами экрана (отключили монитор и т.п.).
+        screen = QApplication.screenAt(QPoint(x, y))
+        if screen is None:
+            screen = QApplication.screens()[0] if QApplication.screens() else None
+        if screen is not None:
+            area = screen.availableGeometry()
+            x = max(area.x(), min(x, area.right() - w + 1))
+            y = max(area.y(), min(y, area.bottom() - h + 1))
+        self.resize(w, h)
+        self.move(x, y)
+        if data.get("maximized"):
+            # Нормальный размер запомнен, поэтому «развернуть» безопасно:
+            # при возврате из максимума окно вернётся к нему.
+            self.setWindowState(self.windowState() | Qt.WindowMaximized)
+
     def _save_layout(self) -> None:
         state = self.docks.save_state()
         self.settings.set("windows", state)
+        self._save_tools_window()
+        self._save_main_window()
         self.settings.save()
         active = self.settings.get("active_profile", "default")
         data = self.profiles.load(active)
@@ -1087,27 +1413,41 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Состояние окон сохранено", 3000)
 
     def _save_profile(self) -> None:
+        ui_event("ui.menu", action="Profile.Save")
         name, ok = QInputDialog.getText(self, "Профиль", "Имя профиля:")
         if not ok or not name:
+            ui_event("ui.menu_cancel", action="Profile.Save")
             return
         data = self.profiles.capture()
         data["windows"] = self.docks.save_state()
         self.profiles.save(name, data)
+        ui_event("profile.saved", name=name)
         self.statusBar().showMessage(f"Профиль {name} сохранён", 3000)
 
     def _load_profile(self) -> None:
+        ui_event("ui.menu", action="Profile.Load")
         names = self.profiles.list_profiles()
         name, ok = QInputDialog.getItem(
             self, "Профиль", "Выберите профиль:", names, 0, False
         )
         if not ok:
+            ui_event("ui.menu_cancel", action="Profile.Load")
             return
         data = self.profiles.activate(name)
-        self.settings.data.update(data)
+        # activate уже применил профиль к настройкам (без служебных секций) —
+        # повторное data.update() вернуло бы их обратно.
         self.docks.load_state(data.get("windows", {}))
+        ui_event("profile.loaded", name=name)
         self.statusBar().showMessage(f"Профиль {name} загружен", 3000)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj is getattr(self, "tools", None) and event.type() in (
+            QEvent.Show,
+            QEvent.Hide,
+        ):
+            # Панель инструментов показали/скрыли не через меню (кнопка окна,
+            # Alt+F4) — пункт «Вид → Инструменты» должен отражать факт.
+            QTimer.singleShot(0, self._sync_tools_action)
         if obj is self.workspace and event.type() == QEvent.MouseButtonPress:
             for win in self.docks.windows.values():
                 if not win.isVisible():
@@ -1118,6 +1458,8 @@ class MainWindow(QMainWindow):
         return False
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        ui_event("ui.close", image_windows=len(getattr(self, "_image_windows", [])))
+        self._closing = True
         # Сохраняем последнюю позицию/размер окна с документом — при новой
         # сессии оно откроется там же.
         self._save_last_image_window_geometry()
@@ -1128,9 +1470,13 @@ class MainWindow(QMainWindow):
             win.close()
         for win, canvas, doc in list(getattr(self, "_doc_windows", [])):
             win.close()
-        # ToolsPanel — самостоятельное окно (Qt.Tool, parent None): без явного
-        # закрытия оно остаётся видимым и не даёт приложению завершиться.
+        # Панель инструментов: сначала запоминаем её геометрию и видимость,
+        # затем закрываем (Qt.Tool с parent None иначе не даст приложению
+        # завершиться).
+        self._save_tools_window()
         self.tools.close()
+        # Позиция/размер главного окна — до сохранения настроек ниже.
+        self._save_main_window()
         active = self.settings.get("active_profile", "default")
         data = self.profiles.load(active)
         data["windows"] = self.docks.save_state()

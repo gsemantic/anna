@@ -31,6 +31,9 @@ DEFAULTS: dict[str, Any] = {
     # history — журнал запросов (промпт, режим, размер, итог).
     "ai": {"connections": [], "active": "", "history": []},
     "last_session": {},
+    # Логирование: enabled=False экономит ресурсы (в файл не пишем),
+    # level — гранулярность при включённом логировании (DEBUG/INFO/WARNING).
+    "logging": {"enabled": True, "level": "DEBUG"},
 }
 
 

@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSlider,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -21,6 +22,7 @@ from PySide6.QtWidgets import (
 from ..images.document import ImageDocument
 from ..images.io import file_dialog_filter, load_image, save_image
 from ..core.settings import get_settings
+from ..utils.logger import ui_event
 from .canvas import Canvas
 from .rulers import Ruler
 from .guides import Guide
@@ -40,11 +42,29 @@ class ImageWindow(QMainWindow):
         parent=None,
         on_closed=None,
     ) -> None:
-        # Окно документа с parent=MainWindow: Qt делает его transient-окном
-        # над родителем, поэтому оно не проваливается под главное при потере
-        # фокуса. Без WindowStaysOnTopHint: on-top накрывал бы собственные
-        # диалоги (файловый браузер) и другие окна приложения.
-        super().__init__(parent, Qt.Window)
+        # Окно документа — transient-окно своего родителя, поэтому WM держит
+        # его над MainWindow и оно не проваливается, когда пользователь кликает
+        # по панелям главного окна.
+        #
+        # В X11 транзиентность — это свойство WM_TRANSIENT_FOR (ICCCM).
+        # Qt выставляет его только для окон с типом Dialog/Tool; для
+        # Qt.Window (тип NORMAL) свойства нет, и WM такой связи не видит —
+        # именно из-за этого окно уходило под главное окно. Поэтому
+        # используем Qt.Dialog: содержимое остаётся обычным QMainWindow
+        # (меню, статусбар), но WM получает корректный WM_TRANSIENT_FOR.
+        # Окно немодальное; кнопки свернуть/развернуть/закрыть добавляем явно.
+        # Без WindowStaysOnTopHint: on-top накрывал бы собственные диалоги
+        # (файловый браузер) и другие окна приложения.
+        flags = (
+            Qt.Window
+            | Qt.Dialog
+            | Qt.WindowTitleHint
+            | Qt.WindowSystemMenuHint
+            | Qt.WindowMinimizeButtonHint
+            | Qt.WindowMaximizeButtonHint
+            | Qt.WindowCloseButtonHint
+        )
+        super().__init__(parent, flags)
         self.setWindowTitle("Anna — изображение")
         self.resize(800, 600)
         self.doc = doc
@@ -85,6 +105,8 @@ class ImageWindow(QMainWindow):
         layout.addWidget(self._h_ruler, 0, 1)
         layout.addWidget(self._v_ruler, 1, 0)
         layout.addWidget(canvas_wrap, 1, 1)
+        # Ползунок масштаба — под холстом, во всю ширину колонки холста.
+        layout.addWidget(self._build_zoom_bar(), 2, 1)
         layout.setColumnStretch(1, 1)
         layout.setRowStretch(1, 1)
 
@@ -92,6 +114,7 @@ class ImageWindow(QMainWindow):
 
         # Синхронизация линеек с холстом
         self.canvas.viewChanged.connect(self._update_rulers)
+        self.canvas.viewChanged.connect(self._sync_zoom_slider)
         self.canvas.guidesChanged.connect(self._update_rulers)
 
         self._build_menu()
@@ -106,8 +129,59 @@ class ImageWindow(QMainWindow):
             self.activated.emit()
         super().changeEvent(event)
 
+    # --- масштаб ---
+
+    def _build_zoom_bar(self) -> QWidget:
+        """Нижняя строка с ползунком масштаба и подписью процентов."""
+        bar = QWidget()
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(6, 2, 6, 2)
+        row.setSpacing(6)
+        row.addWidget(QLabel("Масштаб:"))
+        self.zoom_slider = QSlider(Qt.Horizontal)
+        self.zoom_slider.setRange(10, 800)
+        self.zoom_slider.setValue(int(round(self.canvas._zoom * 100)))
+        self.zoom_slider.setFixedWidth(160)
+        self.zoom_slider.valueChanged.connect(self._on_zoom_changed)
+        row.addWidget(self.zoom_slider)
+        self.zoom_label = QLabel(f"{self.zoom_slider.value()}%")
+        self.zoom_slider.valueChanged.connect(lambda v: self.zoom_label.setText(f"{v}%"))
+        row.addWidget(self.zoom_label)
+        row.addStretch(1)
+        return bar
+
+    def _on_zoom_changed(self, v: int) -> None:
+        """Масштаб применяется с задержкой: при перетаскивании ползунка
+        не перерисовываем холст на каждый шаг (это дорого), а один раз
+        после остановки."""
+        self._pending_zoom = v / 100.0
+        if not hasattr(self, "_zoom_timer"):
+            self._zoom_timer = QTimer(self)
+            self._zoom_timer.setSingleShot(True)
+            self._zoom_timer.setInterval(80)
+            self._zoom_timer.timeout.connect(self._apply_pending_zoom)
+        self._zoom_timer.start()
+
+    def _apply_pending_zoom(self) -> None:
+        self.canvas.set_zoom(self._pending_zoom)
+
+    def _sync_zoom_slider(self) -> None:
+        """Обновить ползунок при зуме колесом/хоткеями (без обратной петли)."""
+        slider = getattr(self, "zoom_slider", None)
+        if slider is None:
+            return
+        v = int(round(self.canvas._zoom * 100))
+        v = max(slider.minimum(), min(slider.maximum(), v))
+        if slider.value() == v:
+            return
+        slider.blockSignals(True)
+        slider.setValue(v)
+        slider.blockSignals(False)
+        self.zoom_label.setText(f"{v}%")
+
     def closeEvent(self, event) -> None:  # noqa: N802
         """Сохранить геометрию перед закрытием (для восстановления при повторном открытии)."""
+        ui_event("image_window.closed", path=getattr(self.doc, "path", ""))
         if self._on_closed is not None:
             self._on_closed(self)
         super().closeEvent(event)
@@ -432,8 +506,10 @@ class ImageWindow(QMainWindow):
         """Переключить полноэкранный режим (F11)."""
         if self.isFullScreen():
             self.showNormal()
+            ui_event("ui.fullscreen_exit", win="image", path=getattr(self.doc, "path", "") or "doc")
         else:
             self.showFullScreen()
+            ui_event("ui.fullscreen_enter", win="image", path=getattr(self.doc, "path", "") or "doc")
         act = getattr(self, "_fullscreen_action", None)
         if act is not None:
             act.blockSignals(True)
@@ -445,6 +521,7 @@ class ImageWindow(QMainWindow):
     def save_file(self) -> None:
         if self.doc and self.doc.path:
             save_image(self.doc.flattened(), self.doc.path)
+            ui_event("image_window.saved", path=self.doc.path)
 
     def save_file_as(self) -> None:
         if not self.doc:
@@ -458,6 +535,7 @@ class ImageWindow(QMainWindow):
                 save_image(self.doc.flattened(), path)
                 self.doc.path = path
                 self.setWindowTitle(f"Anna — {path.rsplit('/', 1)[-1]}")
+                ui_event("image_window.saved_as", path=path)
 
     def open_file(self) -> None:
         """Открыть файл: при уже открытом документе — новым слоем."""
@@ -475,6 +553,7 @@ class ImageWindow(QMainWindow):
             msg.setWindowTitle("Ошибка")
             msg.setText(str(exc))
             msg.exec()
+            ui_event("image_window.open_error", path=path, error=str(exc))
             return
         if self.doc is None:
             self.doc = ImageDocument.from_image(img, path)
@@ -489,6 +568,7 @@ class ImageWindow(QMainWindow):
         self.setWindowTitle(f"Anna — {path.rsplit('/', 1)[-1]}")
         self.raise_()
         self.activateWindow()
+        ui_event("image_window.opened", path=path, mode="new_layer" if self.doc else "new_doc")
 
 
 class _RulerOriginDialog(QDialog):
