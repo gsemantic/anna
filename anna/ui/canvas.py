@@ -122,6 +122,13 @@ class Canvas(QWidget):
         self._dragging_guide_idx: int = -1
         self.guides_color = QColor(90, 156, 255, 180)
         self.show_guides = True
+        # --- Состояние клавиш для выделения ---
+        # "new" — новое выделение (заменяет старое),
+        # "add" — складывается с текущим,
+        # "subtract" — вычитается из текущего.
+        self._selection_mode: str = "new"
+        # Предыдущее выделение, сохранённое для add/subtract операции
+        self._saved_selection_path: QPainterPath | None = None
         # --- История: снимок перед серией изменений одного действия ---
         self._history_before = None
         self._history_label = ""
@@ -543,6 +550,20 @@ class Canvas(QWidget):
         img_y = int((pos.y() - self._pan_offset.y()) / self._zoom) if self._zoom > 0 else 0
         return QPoint(img_x, img_y)
 
+    def _save_selection_path(self) -> None:
+        """Сохранить текущее выделение как QPainterPath для add/subtract.
+
+        Если выделения нет — сохраняется None.
+        """
+        if self.selection_path is not None:
+            self._saved_selection_path = QPainterPath(self.selection_path)
+        elif self.selection is not None and not self.selection.isNull():
+            path = QPainterPath()
+            path.addRect(QRectF(self.selection))
+            self._saved_selection_path = path
+        else:
+            self._saved_selection_path = None
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if not self.document:
             super().mousePressEvent(event)
@@ -595,6 +616,7 @@ class Canvas(QWidget):
             self.update()
             return
         if self.tool in ("select", "select_rect", "select_triangle", "select_star", "select_hexagon"):
+            self._save_selection_path()
             self._selecting = True
             self._sel_moved = False
             self._sel_press_screen = event.position().toPoint()
@@ -604,6 +626,7 @@ class Canvas(QWidget):
             self.update()
             return
         if self.tool == "select_ellipse":
+            self._save_selection_path()
             self._selecting = True
             self._sel_moved = False
             self._sel_press_screen = event.position().toPoint()
@@ -728,6 +751,15 @@ class Canvas(QWidget):
                     return
                 self._sel_moved = True
             self._sel_end = pos
+            if self._sel_start is not None and (event.modifiers() & Qt.ShiftModifier):
+                # Сохраняем пропорции: квадратное выделение
+                dx = self._sel_end.x() - self._sel_start.x()
+                dy = self._sel_end.y() - self._sel_start.y()
+                side = max(abs(dx), abs(dy))
+                self._sel_end = QPoint(
+                    self._sel_start.x() + (side if dx >= 0 else -side),
+                    self._sel_start.y() + (side if dy >= 0 else -side),
+                )
             self._draw_selection()
             return
         if self.tool == "select_lasso" and self._lasso_points:
@@ -804,17 +836,20 @@ class Canvas(QWidget):
         if getattr(self, "_selecting", False):
             self._selecting = False
             self._sel_press_screen = None
+
+            # Строим новый путь и bounding rect
+            new_path: QPainterPath | None = None
+            new_rect: QRect | None = None
+
             if self.tool == "select_ellipse":
-                # Эллиптическое выделение
                 rect = self._ellipse_select_rect()
                 if rect is not None:
+                    new_rect = QRect(rect.normalized())
                     path = QPainterPath()
-                    path.addEllipse(QRectF(rect))
-                    self.selection = QRect(rect.normalized())
-                    self.selection_path = path
-                    self.update()
-                    return
-            if self.tool in ("select_triangle", "select_star", "select_hexagon"):
+                    path.addEllipse(QRectF(new_rect))
+                    new_path = path
+
+            elif self.tool in ("select_triangle", "select_star", "select_hexagon"):
                 rect: QRect | None = None
                 if (
                     self._sel_moved
@@ -827,29 +862,41 @@ class Canvas(QWidget):
                     if rect.width() < SELECT_MIN_SIZE_PX or rect.height() < SELECT_MIN_SIZE_PX:
                         rect = None
                 if rect is not None:
-                    path = self._make_shape_path(self.tool, rect)
-                    if path is not None:
-                        self.selection = rect
-                        self.selection_path = path
-                        self.update()
-                return
-            rect: QRect | None = None
-            if (
-                self._sel_moved
-                and self._sel_start is not None
-                and self._sel_end is not None
-            ):
-                x0, x1 = sorted((self._sel_start.x(), self._sel_end.x()))
-                y0, y1 = sorted((self._sel_start.y(), self._sel_end.y()))
-                rect = self._clamp_rect(QRect(x0, y0, x1 - x0, y1 - y0))
+                    new_rect = rect
+                    new_path = self._make_shape_path(self.tool, rect)
+
+            else:
+                # Прямоугольное выделение (select / select_rect / crop)
+                rect: QRect | None = None
                 if (
-                    rect.width() < SELECT_MIN_SIZE_PX
-                    or rect.height() < SELECT_MIN_SIZE_PX
+                    self._sel_moved
+                    and self._sel_start is not None
+                    and self._sel_end is not None
                 ):
-                    rect = None
+                    x0, x1 = sorted((self._sel_start.x(), self._sel_end.x()))
+                    y0, y1 = sorted((self._sel_start.y(), self._sel_end.y()))
+                    rect = self._clamp_rect(QRect(x0, y0, x1 - x0, y1 - y0))
+                    if rect.width() < SELECT_MIN_SIZE_PX or rect.height() < SELECT_MIN_SIZE_PX:
+                        rect = None
+                if rect is not None:
+                    new_rect = rect
+                    path = QPainterPath()
+                    path.addRect(QRectF(rect))
+                    new_path = path
+
+            # Комбинируем с сохранённым выделением (add / subtract)
+            if new_path is not None:
+                if self._selection_mode == "add" and self._saved_selection_path is not None:
+                    new_path = self._saved_selection_path.united(new_path)
+                elif self._selection_mode == "subtract" and self._saved_selection_path is not None:
+                    new_path = self._saved_selection_path.subtracted(new_path)
+                self.selection = QRect(new_path.boundingRect().toRect())
+                self.selection_path = new_path
+            else:
+                self.selection = None
+                self.selection_path = None
+            self._saved_selection_path = None
             self._sel_moved = False
-            self.selection = rect
-            self.selection_path = None
             self.update()
             return
         if self.tool == "select_lasso":
@@ -1437,7 +1484,23 @@ class Canvas(QWidget):
                 self.zoom_out()
                 event.accept()
                 return
+        else:
+            # Режим выделения: + складывает, - вычитает
+            if event.key() in (Qt.Key_Plus, Qt.Key_Equal):
+                self._selection_mode = "add"
+                event.accept()
+                return
+            if event.key() == Qt.Key_Minus:
+                self._selection_mode = "subtract"
+                event.accept()
+                return
         super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event) -> None:  # noqa: N802
+        key = event.key()
+        if key in (Qt.Key_Plus, Qt.Key_Equal, Qt.Key_Minus):
+            self._selection_mode = "new"
+        super().keyReleaseEvent(event)
 
     def wheelEvent(self, event) -> None:  # noqa: N802
         if event.modifiers() & Qt.ControlModifier:
