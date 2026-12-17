@@ -25,6 +25,18 @@ class ClipData:
     doc_width: int = 0
     doc_height: int = 0
 
+    def to_layer(self) -> "Layer":
+        """Создать слой из ClipData для вставки в документ."""
+        from anna.images.document import Layer as _Layer
+        return _Layer(
+            name=self.name,
+            image=self.image.copy(),
+            visible=self.visible,
+            opacity=self.opacity,
+            x=self.x,
+            y=self.y,
+        )
+
 
 _clipboard: ClipData | None = None
 

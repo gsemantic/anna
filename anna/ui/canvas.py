@@ -1114,6 +1114,154 @@ class Canvas(QWidget):
         self._gradient_p1 = None
         self.update()
 
+    def _selection_mask_pil(self) -> PILImage.Image | None:
+        """Вернуть бинарную маску текущего выделения как PIL "L" (0/255).
+
+        Приоритет: _selection_mask → selection_path → selection.
+        """
+        if self._selection_mask is not None:
+            return self._selection_mask
+        if not self.document:
+            return None
+        w, h = self.document.width, self.document.height
+        mask = PILImage.new("L", (w, h), 0)
+        if self.selection_path is not None:
+            from PySide6.QtGui import QImage as QImg
+
+            qi = QImg(w, h, QImg.Format_Grayscale8)
+            qi.fill(0)
+            p = QPainter(qi)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(255, 255, 255))
+            p.drawPath(self.selection_path)
+            p.end()
+            mask = PILImage.frombytes("L", (w, h), bytes(qi.constBits()))
+        elif self.selection is not None and not self.selection.isNull():
+            import numpy as np
+
+            arr = np.zeros((h, w), dtype=np.uint8)
+            r = self.selection
+            x0, y0 = max(0, r.x()), max(0, r.y())
+            x1, y1 = min(w, r.x() + r.width()), min(h, r.y() + r.height())
+            arr[y0:y1, x0:x1] = 255
+            mask = PILImage.fromarray(arr, "L")
+        return mask
+
+    def invert_selection(self) -> None:
+        """Инвертировать выделение: выделить всё, что не было выделено."""
+        mask = self._selection_mask_pil()
+        if mask is None:
+            return
+        import numpy as np
+
+        arr = np.asarray(mask, dtype=np.uint8)
+        arr = 255 - arr
+        mask = PILImage.fromarray(arr, "L")
+        bbox = mask.getbbox()
+        if bbox is None:
+            self.clear_selection()
+            return
+        self._selection_mask = mask
+        self.selection = QRect(bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1])
+        path = self._mask_to_path(mask)
+        self.selection_path = path
+        self.update()
+
+    # --- Copy / Cut / Paste / Clear selection content ---
+
+    def copy_selection(self) -> None:
+        """Скопировать выделенную область активного слоя в буфер обмена."""
+        if not self.document:
+            return
+        layer = self.document.layers[self.document.active]
+        mask = self._selection_mask_pil()
+        if mask is None or mask.getbbox() is None:
+            return
+        bbox = mask.getbbox()  # (x1, y1, x2, y2)
+        cropped = layer.image.crop(bbox).copy()
+        # Делаем прозрачными пиксели вне маски
+        mask_cropped = mask.crop(bbox)
+        r, g, b, a = cropped.split()
+        import numpy as np
+
+        a_arr = np.asarray(a, dtype=np.uint16)
+        m_arr = np.asarray(mask_cropped, dtype=np.uint16)
+        a_arr = (a_arr * m_arr // 255).astype(np.uint8)
+        cropped.putalpha(PILImage.fromarray(a_arr, "L"))
+        from .clipboard import ClipData, set_clipboard
+
+        set_clipboard(ClipData(
+            name=layer.name,
+            image=cropped,
+            visible=layer.visible,
+            opacity=layer.opacity,
+            x=bbox[0],
+            y=bbox[1],
+            doc_width=self.document.width,
+            doc_height=self.document.height,
+        ))
+
+    def cut_selection(self) -> None:
+        """Вырезать выделенную область (скопировать + очистить)."""
+        if not self.document:
+            return
+        self._begin_history("Вырезать")
+        self.copy_selection()
+        self.clear_content()
+        self._commit_history()
+
+    def clear_content(self) -> None:
+        """Очистить содержимое выделенной области на активном слое."""
+        if not self.document:
+            return
+        layer = self.document.layers[self.document.active]
+        mask = self._selection_mask_pil()
+        if mask is None or mask.getbbox() is None:
+            return
+        img = layer.image.convert("RGBA")
+        # Маска в координатах документа → координаты слоя (layer.x, layer.y)
+        lx, ly = layer.x, layer.y
+        # Вырезаем из полной маски только область, накладываемую на слой
+        mx0 = max(0, lx)
+        my0 = max(0, ly)
+        mx1 = min(mask.width, lx + img.width)
+        my1 = min(mask.height, ly + img.height)
+        if mx1 <= mx0 or my1 <= my0:
+            return  # маска не пересекается со слоем
+        m_cropped = mask.crop((mx0, my0, mx1, my1)).copy()
+        w, h = m_cropped.size
+        import numpy as np
+
+        arr = np.asarray(img, dtype=np.uint8).copy()
+        m_arr = np.asarray(m_cropped, dtype=np.uint8)
+        # Позиция маски на изображении слоя
+        ix = mx0 - lx
+        iy = my0 - ly
+        # Обнуляем RGBA по маске
+        mask_3d = m_arr > 0  # shape (h, w)
+        arr[iy:iy + h, ix:ix + w][mask_3d] = [0, 0, 0, 0]
+        layer.image = PILImage.fromarray(arr, "RGBA")
+        self.update()
+
+    def paste_selection(self) -> None:
+        """Вставить из буфера обмена как новый слой."""
+        from .clipboard import get_clipboard
+
+        data = get_clipboard()
+        if data is None or not self.document:
+            return
+        self._begin_history("Вставить")
+        layer = data.to_layer()
+        self.document.add_layer(layer)
+        self.refresh()
+        self._commit_history()
+
+    def _do_clear(self) -> None:
+        """Очистить содержимое выделения (с историей — для вызова из меню)."""
+        self._begin_history("Очистить")
+        self.clear_content()
+        self._commit_history()
+
     def _paint(self, p0: QPoint, p1: QPoint) -> None:
         """Рисование линии на активном слое (через QImage, без QPainter на PIL).
 
@@ -1541,6 +1689,23 @@ class Canvas(QWidget):
                 self.zoom_out()
                 event.accept()
                 return
+            # Операции с выделением
+            if event.key() == Qt.Key_C:
+                self.copy_selection()
+                event.accept()
+                return
+            if event.key() == Qt.Key_X:
+                self.cut_selection()
+                event.accept()
+                return
+            if event.key() == Qt.Key_V:
+                self.paste_selection()
+                event.accept()
+                return
+            if event.key() == Qt.Key_I:
+                self.invert_selection()
+                event.accept()
+                return
         else:
             # Режим выделения: + складывает, - вычитает
             if event.key() in (Qt.Key_Plus, Qt.Key_Equal):
@@ -1549,6 +1714,14 @@ class Canvas(QWidget):
                 return
             if event.key() == Qt.Key_Minus:
                 self._selection_mode = "subtract"
+                event.accept()
+                return
+            # Delete / Backspace — очистить содержимое выделения
+            if event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+                if self.selection is not None or self.selection_path is not None:
+                    self._begin_history("Очистить")
+                    self.clear_content()
+                    self._commit_history()
                 event.accept()
                 return
         super().keyPressEvent(event)
@@ -1574,6 +1747,16 @@ class Canvas(QWidget):
         undo_act.setEnabled(bool(history and history.can_undo))
         redo_act = menu.addAction("Повторить", self.redo)
         redo_act.setEnabled(bool(history and history.can_redo))
+        menu.addSeparator()
+        # Операции с выделением
+        has_sel = (self.selection is not None and not self.selection.isNull()
+                   or self.selection_path is not None)
+        menu.addAction("Вырезать", self.cut_selection).setEnabled(has_sel)
+        menu.addAction("Копировать", self.copy_selection).setEnabled(has_sel)
+        menu.addAction("Вставить", self.paste_selection)
+        menu.addSeparator()
+        menu.addAction("Очистить", lambda: self._do_clear()).setEnabled(has_sel)
+        menu.addAction("Инвертировать выделение", self.invert_selection).setEnabled(has_sel)
         menu.addSeparator()
         menu.addAction("Сбросить кисть", lambda: setattr(self, "brush_size", 8))
         menu.addAction("Масштаб 100%", lambda: self.set_zoom(1.0))
