@@ -616,7 +616,18 @@ class Canvas(QWidget):
             self.update()
             return
         if self.tool in ("select", "select_rect", "select_triangle", "select_star", "select_hexagon"):
-            self._save_selection_path()
+            if self._selection_mode == "new":
+                self._save_selection_path()
+            else:
+                # При add/subtract не сбрасываем selection — старый контур остаётся видимым
+                if self.selection_path is not None:
+                    self._saved_selection_path = QPainterPath(self.selection_path)
+                elif self.selection is not None and not self.selection.isNull():
+                    path = QPainterPath()
+                    path.addRect(QRectF(self.selection))
+                    self._saved_selection_path = path
+                else:
+                    self._saved_selection_path = None
             self._selecting = True
             self._sel_moved = False
             self._sel_press_screen = event.position().toPoint()
@@ -626,7 +637,17 @@ class Canvas(QWidget):
             self.update()
             return
         if self.tool == "select_ellipse":
-            self._save_selection_path()
+            if self._selection_mode == "new":
+                self._save_selection_path()
+            else:
+                if self.selection_path is not None:
+                    self._saved_selection_path = QPainterPath(self.selection_path)
+                elif self.selection is not None and not self.selection.isNull():
+                    path = QPainterPath()
+                    path.addRect(QRectF(self.selection))
+                    self._saved_selection_path = path
+                else:
+                    self._saved_selection_path = None
             self._selecting = True
             self._sel_moved = False
             self._sel_press_screen = event.position().toPoint()
@@ -1017,6 +1038,15 @@ class Canvas(QWidget):
             return
         # Рамка эллипса / прямоугольника в процессе перетаскивания
         if getattr(self, "_selecting", False) and self._sel_start is not None and self._sel_end is not None:
+            # Если есть сохранённый контур (add/subtract) — рисуем его полупрозрачным
+            if self._saved_selection_path is not None:
+                old_pen = painter.pen()
+                painter.setPen(QPen(QColor(0, 200, 255, 100), 1.5, Qt.DashLine))
+                transform = QTransform()
+                transform.translate(ox, oy)
+                transform.scale(z, z)
+                painter.drawPath(transform.map(self._saved_selection_path))
+                painter.setPen(old_pen)
             painter.setPen(cyan)
             r = QRect(to_screen(self._sel_start), to_screen(self._sel_end)).normalized()
             if self.tool == "select_ellipse":
