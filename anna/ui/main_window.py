@@ -447,13 +447,22 @@ class MainWindow(QMainWindow):
         edit_menu = mb.addMenu("&Правка")
         self._undo_act = edit_menu.addAction("Отменить", self._undo, "Ctrl+Z")
         self._redo_act = edit_menu.addAction("Повторить", self._redo, "Ctrl+Shift+Z")
+        edit_menu.addSeparator()
+
+        # Операции с выделением — делегируются активному canvas
+        edit_menu.addAction("Вырезать", self._selection_cut, "Ctrl+X")
+        edit_menu.addAction("Копировать", self._selection_copy, "Ctrl+C")
+        edit_menu.addAction("Вставить", self._selection_paste, "Ctrl+V")
+        edit_menu.addSeparator()
+        edit_menu.addAction("Очистить выделение", self._selection_clear)
+        edit_menu.addAction("Инвертировать выделение", self._selection_invert, "Ctrl+I")
         self._sync_history_actions()
 
         layers_menu = mb.addMenu("С&лои")
         layers_menu.addAction("Новый слой", self.layers.add_layer, "Ctrl+Shift+N")
         layers_menu.addAction("Дублировать слой", self.layers.duplicate_layer, "Ctrl+J")
-        layers_menu.addAction("Копировать слой", self.layers.copy_layer, "Ctrl+C")
-        layers_menu.addAction("Вставить на слой", self.layers.paste_layer, "Ctrl+V")
+        layers_menu.addAction("Копировать слой", self.layers.copy_layer, "Ctrl+Shift+C")
+        layers_menu.addAction("Вставить на слой", self.layers.paste_layer, "Ctrl+Shift+V")
         layers_menu.addSeparator()
         layers_menu.addAction("Переместить выше", lambda: self.layers.move_layer(1), "Ctrl+]")
         layers_menu.addAction("Переместить ниже", lambda: self.layers.move_layer(-1), "Ctrl+[")
@@ -697,6 +706,33 @@ class MainWindow(QMainWindow):
         if getattr(self, "layers", None) is not None:
             self.layers.refresh()
         self._sync_history_actions()
+
+    # --- Операции с выделением — делегируются активному canvas ---
+
+    def _selection_copy(self) -> None:
+        canvas = self._active_canvas()
+        if canvas is not None:
+            canvas.copy_selection()
+
+    def _selection_cut(self) -> None:
+        canvas = self._active_canvas()
+        if canvas is not None:
+            canvas.cut_selection()
+
+    def _selection_paste(self) -> None:
+        canvas = self._active_canvas()
+        if canvas is not None:
+            canvas.paste_selection()
+
+    def _selection_clear(self) -> None:
+        canvas = self._active_canvas()
+        if canvas is not None:
+            canvas._do_clear()
+
+    def _selection_invert(self) -> None:
+        canvas = self._active_canvas()
+        if canvas is not None:
+            canvas.invert_selection()
 
     def _on_history_changed(self) -> None:
         """После отмены/повтора перерисовать холст и список слоёв."""

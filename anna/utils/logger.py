@@ -1,7 +1,8 @@
 """Централизованная настройка логирования для диагностики.
 
 Лог-файл пишется в каталог настроек приложения (``~/.config/anna/logs/anna.log``)
-и дублируется в консоль. Ротация: 10 МБ, 5 файлов.
+и дублируется в консоль. При каждом запуске приложения лог-файл
+**перезаписывается** (хранится только последняя сессия).
 
 Включается/выключается ключом ``logging.enabled`` в настройках
 (``anna.core.settings``). При ``enabled=False`` уровень файла ставится в
@@ -23,7 +24,6 @@ API::
 from __future__ import annotations
 
 import logging
-import logging.handlers
 import os
 import sys
 import time
@@ -34,9 +34,8 @@ from typing import Any
 # внутри пакета ``anna`` автоматически наследуют настройки.
 ROOT_NAME = "anna"
 
-# --- ротация ---
-_MAX_BYTES = 10 * 1024 * 1024  # 10 МБ на файл
-_BACKUP_COUNT = 5
+# --- перезапись при старте (только последняя сессия) ---
+_MAX_BYTES = 10 * 1024 * 1024  # 10 МБ (не используется, оставлено для совместимости)
 
 _FMT = "%(asctime)s  %(levelname)-8s  %(name)s:%(lineno)d  %(message)s"
 _DATE_FMT = "%Y-%m-%d %H:%M:%S"
@@ -86,10 +85,9 @@ def setup_logging(settings: Any) -> None:
             pass
 
     if enabled:
-        file_handler = logging.handlers.RotatingFileHandler(
+        file_handler = logging.FileHandler(
             log_dir() / "anna.log",
-            maxBytes=_MAX_BYTES,
-            backupCount=_BACKUP_COUNT,
+            mode="w",
             encoding="utf-8",
         )
         file_handler.setFormatter(logging.Formatter(_FMT, datefmt=_DATE_FMT))
