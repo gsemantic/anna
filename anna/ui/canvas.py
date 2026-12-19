@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QImage,
@@ -36,6 +36,20 @@ from .guides import Guide
 # размер прямоугольника выделения (px изображения), иначе кликают без движения.
 SELECT_MIN_DRAG_PX = 3
 SELECT_MIN_SIZE_PX = 1
+
+# Типы трансформации
+class TransformType:
+    SCALE = "scale"
+    ROTATE = "rotate"
+    DISTORT = "distort"
+    PERSPECTIVE = "perspective"
+
+TRANSFORM_NAMES = {
+    TransformType.SCALE: "Scale",
+    TransformType.ROTATE: "Rotate",
+    TransformType.DISTORT: "Distort",
+    TransformType.PERSPECTIVE: "Perspective",
+}
 
 # Порог «магической палочки»: максимальное отклонение каждого канала от
 # опорного цвета (RGB), которое считается тем же цветом.
@@ -143,11 +157,16 @@ class Canvas(QWidget):
         self._history_merge_key: str | None = None
         # --- Свободная трансформация (Ctrl+T) ---
         self._transform_mode = False
+        self._transform_type = TransformType.SCALE  # тип трансформации по умолчанию
         self._transform_rect: QRect | None = None  # bounding rect в координатах документа
         self._transform_drag_handle = -1  # -1 = нет, 0-7 = ручка
         self._transform_drag_start: QPoint | None = None
         self._transform_orig_rect: QRect | None = None  # исходный rect до трансформации
         self._transform_orig_path: QPainterPath | None = None
+        self._transform_rotation: float = 0.0
+        self._transform_rotation_start: float = 0.0
+        self._transform_rotation_base: float = 0.0
+        self._rotate_handle_screen: QPoint | None = None
         # Анимация "бегущих муравьёв" для рамки трансформации
         self._marching_ants_offset = 0
         self._marching_ants_timer = QTimer(self)
@@ -602,6 +621,10 @@ class Canvas(QWidget):
             if handle >= 0:
                 self._transform_drag_handle = handle
                 self._transform_drag_start = event.position().toPoint()
+                # Сброс для нового drag поворота
+                if self._transform_type == TransformType.ROTATE:
+                    self._transform_rotation_start = 0.0
+                    self._transform_rotation_base = self._transform_rotation
                 event.accept()
                 return
             # Клик внутри рамки — перемещение всей рамки
@@ -1164,10 +1187,134 @@ class Canvas(QWidget):
         sw = int(r.width() * z)
         sh = int(r.height() * z)
 
-        # 1. Затемнение снаружи рамки
         vw = self.width()
         vh = self.height()
         overlay = QColor(0, 0, 0, 110)
+
+        if self._transform_type == TransformType.ROTATE:
+            # --- ROTATE: затемнение, рамка и ручки повёрнуты ---
+            cx = sx + sw // 2
+            cy = sy + sh // 2
+            angle_rad = math.radians(self._transform_rotation)
+
+            # 1. Затемнение: большой прямоугольник с вырезанным повёрнутым прямоугольником
+            outer_path = QPainterPath()
+            outer_path.addRect(QRectF(0, 0, vw, vh))
+            inner = QPainterPath()
+            inner.addRect(QRectF(-sw // 2, -sh // 2, sw, sh))
+            inner_t = QTransform().translate(cx, cy).rotate(self._transform_rotation).map(inner)
+            outer_path = outer_path.subtracted(inner_t)
+            painter.fillPath(outer_path, overlay)
+
+            # 2. Повёрнутый контур исходного выделения
+            if self._transform_orig_path is not None and not self._transform_orig_path.isEmpty():
+                orig = self._transform_orig_rect
+                if orig and orig.width() > 0 and orig.height() > 0:
+                    sx_f = r.width() / orig.width()
+                    sy_f = r.height() / orig.height()
+                else:
+                    sx_f = sy_f = 1.0
+                path = QPainterPath(self._transform_orig_path)
+                path.translate(-orig.x(), -orig.y())
+                path = QTransform().scale(sx_f, sy_f).map(path)
+                path.translate(r.x(), r.y())
+                doc_cx = r.x() + r.width() / 2
+                doc_cy = r.y() + r.height() / 2
+                rot = QTransform().translate(doc_cx, doc_cy).rotate(self._transform_rotation).translate(-doc_cx, -doc_cy)
+                path = rot.map(path)
+                dp = [4, 4]
+                painter.save()
+                painter.translate(ox, oy)
+                painter.scale(z, z)
+                pen_orig_black = QPen(QColor(0, 0, 0), 2, Qt.CustomDashLine)
+                pen_orig_black.setDashPattern(dp)
+                pen_orig_black.setDashOffset(self._marching_ants_offset)
+                painter.setPen(pen_orig_black)
+                painter.setBrush(Qt.NoBrush)
+                painter.drawPath(path)
+                pen_orig_white = QPen(QColor(255, 255, 255), 2, Qt.CustomDashLine)
+                pen_orig_white.setDashPattern(dp)
+                pen_orig_white.setDashOffset(self._marching_ants_offset + 4)
+                painter.setPen(pen_orig_white)
+                painter.drawPath(path)
+                painter.restore()
+
+            # 3. Рамка трансформации + ручки с поворотом
+            handle_size = 8
+            half = handle_size // 2
+            painter.save()
+            painter.translate(cx, cy)
+            painter.rotate(self._transform_rotation)
+            dp = [4, 4]
+            pen_black = QPen(QColor(0, 0, 0), 2, Qt.CustomDashLine)
+            pen_black.setDashPattern(dp)
+            pen_black.setDashOffset(self._marching_ants_offset)
+            painter.setPen(pen_black)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(-sw // 2, -sh // 2, sw, sh)
+            pen_white = QPen(QColor(255, 255, 255), 2, Qt.CustomDashLine)
+            pen_white.setDashPattern(dp)
+            pen_white.setDashOffset(self._marching_ants_offset + 4)
+            painter.setPen(pen_white)
+            painter.drawRect(-sw // 2, -sh // 2, sw, sh)
+            pen = QPen(QColor(0, 200, 255), 1, Qt.SolidLine)
+            painter.setPen(pen)
+            painter.drawRect(-sw // 2, -sh // 2, sw, sh)
+            # Ручки (круговые)
+            painter.setBrush(QColor(255, 255, 255))
+            painter.setPen(QPen(QColor(0, 150, 220), 1))
+            r_handles = [
+                (-sw // 2, -sh // 2),              # 0
+                (0, -sh // 2),                      # 1
+                (sw // 2, -sh // 2),                # 2
+                (sw // 2, 0),                       # 3
+                (sw // 2, sh // 2),                 # 4
+                (0, sh // 2),                       # 5
+                (-sw // 2, sh // 2),                # 6
+                (-sw // 2, 0),                      # 7
+            ]
+            for hx, hy in r_handles:
+                painter.drawEllipse(QRectF(hx - half, hy - half, handle_size, handle_size))
+            painter.restore()
+
+            # Центральная точка (без поворота)
+            painter.setBrush(QColor(0, 150, 220))
+            painter.drawEllipse(QRectF(cx - 2, cy - 2, 4, 4))
+
+            # Внешняя ручка поворота над рамкой
+            rot_rad = math.radians(self._transform_rotation)
+            rox = int(cx + 0 * math.cos(rot_rad) - (-16) * math.sin(rot_rad))
+            roy = int(cy + 0 * math.sin(rot_rad) + (-16) * math.cos(rot_rad))
+            painter.setBrush(QColor(220, 220, 255))
+            painter.setPen(QPen(QColor(0, 120, 200), 1.5))
+            painter.drawEllipse(QRectF(rox - 5, roy - 5, 10, 10))
+            painter.drawLine(rox, roy + 5, cx, cy)
+            self._rotate_handle_screen = QPoint(rox, roy)
+
+            # Линии угла (референс вертикаль + линия угла)
+            if abs(self._transform_rotation) > 0.5:
+                painter.save()
+                painter.setPen(QPen(QColor(200, 200, 200, 180), 1, Qt.DashLine))
+                painter.drawLine(cx, cy, cx, cy - max(sw, sh))
+                radius = max(sw, sh) // 2 + 10
+                ex = cx + int(radius * math.sin(angle_rad))
+                ey = cy - int(radius * math.cos(angle_rad))
+                painter.drawLine(cx, cy, ex, ey)
+                painter.restore()
+
+            # Подпись типа
+            painter.save()
+            painter.setPen(QColor(255, 255, 255, 180))
+            font = painter.font()
+            font.setPointSize(9)
+            painter.setFont(font)
+            type_name = TRANSFORM_NAMES.get(self._transform_type, self._transform_type.name.title())
+            painter.drawText(sx, sy - 10, f"{type_name}")
+            painter.restore()
+            return
+
+        # --- Для остальных типов трансформации (без поворота) ---
+        # 1. Затемнение снаружи рамки
         painter.fillRect(QRect(0, 0, vw, sy), overlay)
         painter.fillRect(QRect(0, sy, sx, sh), overlay)
         painter.fillRect(QRect(sx + sw + 1, sy, vw - sx - sw - 1, sh), overlay)
@@ -1185,25 +1332,28 @@ class Canvas(QWidget):
             path.translate(-orig.x(), -orig.y())
             path = QTransform().scale(sx_f, sy_f).map(path)
             path.translate(r.x(), r.y())
-            dash_pattern = [4, 4]
+            dp = [4, 4]
             painter.save()
             painter.setClipRect(sx, sy, sw, sh)
             painter.translate(ox, oy)
             painter.scale(z, z)
             pen_orig_black = QPen(QColor(0, 0, 0), 2, Qt.CustomDashLine)
-            pen_orig_black.setDashPattern(dash_pattern)
+            pen_orig_black.setDashPattern(dp)
             pen_orig_black.setDashOffset(self._marching_ants_offset)
             painter.setPen(pen_orig_black)
             painter.setBrush(Qt.NoBrush)
             painter.drawPath(path)
             pen_orig_white = QPen(QColor(255, 255, 255), 2, Qt.CustomDashLine)
-            pen_orig_white.setDashPattern(dash_pattern)
+            pen_orig_white.setDashPattern(dp)
             pen_orig_white.setDashOffset(self._marching_ants_offset + 4)
             painter.setPen(pen_orig_white)
             painter.drawPath(path)
             painter.restore()
 
-        # 3. Рамка трансформации: «бегущие муравьи» по периметру внешней рамки
+        # 3. Рамка трансформации + ручки
+        handle_size = 8
+        half = handle_size // 2
+
         dash_pattern = [4, 4]  # 4px чёрный, 4px белый
         # Чёрный пунктир (фон)
         pen_black = QPen(QColor(0, 0, 0), 2, Qt.CustomDashLine)
@@ -1225,8 +1375,6 @@ class Canvas(QWidget):
         painter.drawRect(sx, sy, sw, sh)
 
         # 5. Ручки (8 штук: углы + середины сторон)
-        handle_size = 8
-        half = handle_size // 2
         handles = [
             (sx, sy),              # 0 - верх-левый
             (sx + sw // 2, sy),    # 1 - верх-центр
@@ -1346,6 +1494,13 @@ class Canvas(QWidget):
         """Определить, по какой ручке трансформации кликнули (0-7), или -1."""
         if not self._transform_rect:
             return -1
+
+        # Для ROTATE: сначала проверяем внешнюю ручку
+        if self._transform_type == TransformType.ROTATE and self._rotate_handle_screen is not None:
+            rh = self._rotate_handle_screen
+            if abs(screen_pos.x() - rh.x()) <= 8 and abs(screen_pos.y() - rh.y()) <= 8:
+                return 1  # верхняя середина
+
         z = self._zoom
         ox = self._pan_offset.x()
         oy = self._pan_offset.y()
@@ -1387,7 +1542,7 @@ class Canvas(QWidget):
         return None
 
     def _drag_transform_handle(self, screen_pos: QPoint) -> None:
-        """Перетаскивание ручки: растягиваем рамку выделения."""
+        """Перетаскивание ручки трансформации в зависимости от типа."""
         if not self._transform_rect or self._transform_drag_start is None:
             return
         z = self._zoom
@@ -1396,9 +1551,15 @@ class Canvas(QWidget):
         dpy = (screen_pos.y() - start.y()) / z
         self._transform_drag_start = screen_pos
 
+        handle = self._transform_drag_handle
+        ttype = self._transform_type
+
+        if ttype == TransformType.ROTATE:
+            self._drag_rotate(handle, screen_pos)
+            return
+
         r = self._transform_rect
         x1, y1, x2, y2 = r.left(), r.top(), r.right(), r.bottom()
-        handle = self._transform_drag_handle
 
         if handle == 8:
             # Перемещение всей рамки
@@ -1429,6 +1590,32 @@ class Canvas(QWidget):
         top_left = QPoint(min(x1, x2), min(y1, y2))
         bottom_right = QPoint(max(x1, x2), max(y1, y2))
         self._transform_rect = QRect(top_left, bottom_right)
+        self.update()
+
+    def _drag_rotate(self, handle: int, screen_pos: QPoint) -> None:
+        """Поворот: вращаем рамку вокруг центра."""
+        r = self._transform_rect
+        cx = r.center().x()
+        cy = r.center().y()
+
+        z = self._zoom
+        ox = self._pan_offset.x()
+        oy = self._pan_offset.y()
+
+        # Текущий угол от центра к курсору (в координатах документа)
+        sx = (screen_pos.x() - ox) / z
+        sy = (screen_pos.y() - oy) / z
+        angle = math.degrees(math.atan2(sy - cy, sx - cx))
+
+        # Запоминаем угол на момент первого drag-кадра
+        if not hasattr(self, '_transform_rotation_start') or self._transform_rotation_start == 0.0:
+            self._transform_rotation_start = angle
+            self._transform_rotation_base = self._transform_rotation
+
+        # Текущий поворот = базовый + смещение от стартового
+        delta = angle - self._transform_rotation_start
+        self._transform_rotation = self._transform_rotation_base + delta
+
         self.update()
 
     def _nudge_selection(self, dx: int, dy: int) -> None:
@@ -1519,6 +1706,10 @@ class Canvas(QWidget):
         self._transform_orig_path = None
         self._transform_drag_handle = -1
         self._transform_drag_start = None
+        self._rotate_handle_screen = None
+        self._transform_rotation = 0.0
+        self._transform_rotation_start = 0.0
+        self._transform_rotation_base = 0.0
         self._clicked_outside_transform = False
         self._selecting = False
         self._drawing = False
