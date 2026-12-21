@@ -681,6 +681,7 @@ class Canvas(QWidget):
             # видимым. Блокируем инструмент (accept), меню открываем здесь же.
             if event.button() == Qt.RightButton:
                 self._exit_transform_mode(apply=True)
+                self._skip_next_tool_action = True
                 event.accept()
                 return
             # ЛКМ: проверяем, кликнули ли по ручке
@@ -705,6 +706,7 @@ class Canvas(QWidget):
                 return
             # Клик снаружи — выходим из трансформации, применяем изменения к выделению
             self._exit_transform_mode(apply=True)
+            self._skip_next_tool_action = True
             self._clicked_outside_transform = True  # флаг для mouseReleaseEvent
             # Следующий press инструмента поглощаем, чтобы выделение не
             # "отпрыгивало" к точке курсора после завершения трансформации.
@@ -841,6 +843,7 @@ class Canvas(QWidget):
         """Двойной клик — применить трансформацию (как Enter)."""
         if self._transform_mode:
             self._exit_transform_mode(apply=True)
+            self._skip_next_tool_action = True
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
@@ -2062,12 +2065,14 @@ class Canvas(QWidget):
             if event.key() in (Qt.Key_Return, Qt.Key_Enter):
                 if self._transform_mode:
                     self._exit_transform_mode(apply=True)
+                    self._skip_next_tool_action = True
                     event.accept()
                     return
             # Escape — отменить трансформацию
             if event.key() == Qt.Key_Escape:
                 if self._transform_mode:
                     self._exit_transform_mode(apply=False)
+                    self._skip_next_tool_action = True
                     event.accept()
                     return
                 self.clear_selection()
@@ -2110,6 +2115,7 @@ class Canvas(QWidget):
         """ПКМ — контекстное меню. Если активна трансформация — выходим из неё."""
         if self._transform_mode:
             self._exit_transform_mode(apply=True)
+            self._skip_next_tool_action = True
         self._show_context_menu(event.globalPos())
 
     def _show_context_menu(self, pos) -> None:
