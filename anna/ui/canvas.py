@@ -870,11 +870,18 @@ class Canvas(QWidget):
             return
         # Обычное выделение: QRect (прямоугольник) или QPainterPath (эллипс/lasso)
         if self.selection_path is not None:
-            painter.setPen(QPen(QColor(0, 200, 255), 2, Qt.DashLine))
-            # Путь хранится в координатах документа -> масштабируем на экран
+            vw = self.width()
+            vh = self.height()
+            # Затемняем область ВНЕ выделения, чтобы выделение выделялось
+            outer_path = QPainterPath()
+            outer_path.addRect(QRectF(0, 0, vw, vh))
             transform = QTransform()
             transform.translate(ox, oy)
             transform.scale(z, z)
+            inner_path = transform.map(self.selection_path)
+            outer_path = outer_path.subtracted(inner_path)
+            painter.fillPath(outer_path, QColor(0, 0, 0, 110))
+            painter.setPen(QPen(QColor(0, 200, 255), 2, Qt.DashLine))
             painter.drawPath(transform.map(self.selection_path))
             return
         if self.selection is None or self.selection.isNull():
