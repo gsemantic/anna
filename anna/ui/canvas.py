@@ -1104,7 +1104,7 @@ class Canvas(QWidget):
             font = painter.font()
             font.setPointSize(9)
             painter.setFont(font)
-            type_name = TRANSFORM_NAMES.get(self._transform_type, self._transform_type.name.title())
+            type_name = TRANSFORM_NAMES.get(self._transform_type, str(self._transform_type).title())
             painter.drawText(sx, sy - 10, f"{type_name}")
             painter.restore()
             return
