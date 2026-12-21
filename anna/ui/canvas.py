@@ -14,6 +14,7 @@ from PySide6.QtGui import (
     QImage,
     QPainter,
     QPainterPath,
+    QPolygonF,
     QPen,
     QPixmap,
     QTransform,
@@ -60,12 +61,14 @@ SELECT_MIN_SIZE_PX = 1
 class TransformType:
     SCALE = "scale"
     ROTATE = "rotate"
+    SKEW = "skew"
     DISTORT = "distort"
     PERSPECTIVE = "perspective"
 
 TRANSFORM_NAMES = {
     TransformType.SCALE: "Scale",
     TransformType.ROTATE: "Rotate",
+    TransformType.SKEW: "Skew",
     TransformType.DISTORT: "Distort",
     TransformType.PERSPECTIVE: "Perspective",
 }
@@ -188,6 +191,10 @@ class Canvas(QWidget):
         self._transform_rotation: float = 0.0
         self._transform_rotation_start: float = 0.0
         self._transform_rotation_base: float = 0.0
+        self._transform_skew_x: float = 0.0
+        self._transform_skew_y: float = 0.0
+        self._transform_quad: list | None = None
+        self._transform_orig_quad: list | None = None
         self._rotate_handle_screen: QPoint | None = None
         # Анимация "бегущих муравьёв" для рамки трансформации
         self._marching_ants_offset = 0
@@ -1346,6 +1353,12 @@ class Canvas(QWidget):
         if ttype == TransformType.ROTATE:
             self._drag_rotate(handle, screen_pos)
             return
+        if ttype == TransformType.SKEW:
+            self._drag_skew(handle, screen_pos)
+            return
+        if ttype in (TransformType.DISTORT, TransformType.PERSPECTIVE):
+            self._drag_quad(handle, screen_pos)
+            return
 
         r = self._transform_rect
         x1, y1, x2, y2 = r.left(), r.top(), r.right(), r.bottom()
@@ -1408,6 +1421,39 @@ class Canvas(QWidget):
 
         self.update()
 
+    def _drag_skew(self, handle: int, screen_pos: QPoint) -> None:
+        """Наклон: сдвигаем противоположные стороны."""
+        if self._transform_rect is None or self._transform_drag_start is None:
+            return
+        z = self._zoom
+        start = self._transform_drag_start
+        dpx = (screen_pos.x() - start.x()) / z
+        dpy = (screen_pos.y() - start.y()) / z
+        self._transform_drag_start = screen_pos
+        r = self._transform_rect
+        # handle 1/5 (top/bottom center) -> horizontal skew; 3/7 (left/right) -> vertical
+        if handle in (1, 5):
+            self._transform_skew_x += dpx
+        elif handle in (3, 7):
+            self._transform_skew_y += dpy
+        elif handle in (0, 2, 4, 6):
+            # углы — оба наклона
+            self._transform_skew_x += dpx
+            self._transform_skew_y += dpy
+        self.update()
+
+    def _drag_quad(self, handle: int, screen_pos: QPoint) -> None:
+        """Деформирование/перспектива: двигаем угол quad."""
+        if self._transform_quad is None or self._transform_drag_start is None:
+            return
+        z = self._zoom
+        ox = self._pan_offset.x()
+        oy = self._pan_offset.y()
+        pos_doc = QPointF((screen_pos.x() - ox) / z, (screen_pos.y() - oy) / z)
+        if 0 <= handle <= 3:
+            self._transform_quad[handle] = pos_doc
+        self.update()
+
     def _nudge_selection(self, dx: int, dy: int) -> None:
         """Сдвинуть рамку выделения (не содержимое)."""
         if self._transform_mode:
@@ -1424,12 +1470,55 @@ class Canvas(QWidget):
             self.selection.translate(dx, dy)
             self.update()
 
+    def _flip_selection_h(self) -> None:
+        """Отразить выделение по горизонтали."""
+        if self.selection_path is not None and not self.selection_path.isEmpty():
+            r = self.selection_path.boundingRect()
+            cx = r.x() + r.width() / 2.0
+            t = QTransform()
+            t.translate(cx, 0)
+            t.scale(-1, 1)
+            t.translate(-cx, 0)
+            self.selection_path = t.map(self.selection_path)
+            self.selection = QRect(self.selection_path.boundingRect().toRect())
+            self.update()
+        elif self.selection is not None and not self.selection.isNull():
+            r = self.selection
+            self.selection = QRect(r.right(), r.top(), -r.width(), r.height()).normalized()
+            self.update()
+
+    def _flip_selection_v(self) -> None:
+        """Отразить выделение по вертикали."""
+        if self.selection_path is not None and not self.selection_path.isEmpty():
+            r = self.selection_path.boundingRect()
+            cy = r.y() + r.height() / 2.0
+            t = QTransform()
+            t.translate(0, cy)
+            t.scale(1, -1)
+            t.translate(0, -cy)
+            self.selection_path = t.map(self.selection_path)
+            self.selection = QRect(self.selection_path.boundingRect().toRect())
+            self.update()
+        elif self.selection is not None and not self.selection.isNull():
+            r = self.selection
+            self.selection = QRect(r.left(), r.bottom(), r.width(), -r.height()).normalized()
+            self.update()
+
     # --- Свободная трансформация выделения (Ctrl+Shift+T) ---
 
-    def _enter_transform_mode(self) -> None:
-        """Войти в режим свободной трансформации: растягивать/сдвигать рамку выделения."""
+    def _enter_transform_mode(self, ttype=None) -> None:
+        """Войти в режим трансформации выбранного типа."""
         if not self.document:
             return
+        if ttype is None:
+            ttype = TransformType.SCALE
+        # Если выделение прямоугольное (без path) — переводим в путь, чтобы
+        # трансформации (наклон/деформация/перспектива) могли примениться.
+        if (self.selection_path is None or self.selection_path.isEmpty()) and \
+           self.selection is not None and not self.selection.isNull():
+            _p = QPainterPath()
+            _p.addRect(QRectF(self.selection))
+            self.selection_path = _p
         # Нужен bounding rect — либо QRect selection, либо bbox selection_path
         rect = self._get_selection_rect()
         if rect is None or rect.isNull():
@@ -1441,9 +1530,21 @@ class Canvas(QWidget):
                                      else None)
         self._transform_saved_mask = self._selection_mask  # сохраняем маску для отмены
         self._transform_mode = True
+        self._transform_type = ttype
         self._transform_drag_handle = -1
         self._transform_drag_start = None
         self._skip_next_tool_action = False
+        if ttype in (TransformType.DISTORT, TransformType.PERSPECTIVE):
+            r = QRect(rect)
+            self._transform_quad = [QPointF(r.topLeft()), QPointF(r.topRight()),
+                                     QPointF(r.bottomRight()), QPointF(r.bottomLeft())]
+            self._transform_orig_quad = [QPointF(p) for p in self._transform_quad]
+        else:
+            self._transform_quad = None
+            self._transform_orig_quad = None
+        self._transform_skew_x = 0.0
+        self._transform_skew_y = 0.0
+        self._transform_rotation = 0.0
         self.update()
         ui_event("canvas.transform_enter", bbox=list((rect.x(), rect.y(),
                   rect.x() + rect.width(), rect.y() + rect.height())))
@@ -1456,22 +1557,49 @@ class Canvas(QWidget):
         if not self._transform_mode or not self.document:
             return
         if apply and self._transform_rect is not None:
-            # Применяем трансформированный rect к selection / selection_path
             r = self._transform_rect
-            if self.selection_path is not None and not self.selection_path.isEmpty():
-                # Растягиваем selection_path пропорционально изменению rect
-                orig = self._transform_orig_rect
-                if orig and orig.width() > 0 and orig.height() > 0:
-                    sx = r.width() / orig.width()
-                    sy = r.height() / orig.height()
-                    path = QPainterPath(self._transform_orig_path)
-                    # транслируем в (0,0), масштабируем, транслируем обратно
-                    path.translate(-orig.x(), -orig.y())
-                    path = QTransform().scale(sx, sy).map(path)
-                    path.translate(r.x(), r.y())
+            ttype = self._transform_type
+            if ttype in (TransformType.DISTORT, TransformType.PERSPECTIVE) and self._transform_quad is not None and self._transform_orig_quad is not None:
+                if self.selection_path is not None and not self.selection_path.isEmpty() and self._transform_orig_path is not None:
+                    t = QTransform()
+                    QTransform.quadToQuad(
+                        QPolygonF([QPointF(p) for p in self._transform_orig_quad]),
+                        QPolygonF([QPointF(p) for p in self._transform_quad]), t)
+                    path = t.map(QPainterPath(self._transform_orig_path))
                     self.selection_path = path
-            self.selection = QRect(QPoint(min(r.left(), r.right()), min(r.top(), r.bottom())),
-                               QPoint(max(r.left(), r.right()), max(r.top(), r.bottom())))
+                xs = [p.x() for p in self._transform_quad]
+                ys = [p.y() for p in self._transform_quad]
+                self.selection = QRect(QPoint(int(min(xs)), int(min(ys))),
+                                   QPoint(int(max(xs)), int(max(ys))))
+            elif ttype == TransformType.SKEW:
+                if self.selection_path is not None and not self.selection_path.isEmpty() and self._transform_orig_path is not None:
+                    orig = self._transform_orig_rect
+                    cx = orig.x() + orig.width()/2.0
+                    cy = orig.y() + orig.height()/2.0
+                    tr = QTransform()
+                    tr.translate(cx, cy)
+                    tr.shear(self._transform_skew_x / max(1, orig.width()),
+                             self._transform_skew_y / max(1, orig.height()))
+                    tr.translate(-cx, -cy)
+                    path = tr.map(self._transform_orig_path)
+                    self.selection_path = path
+                    self.selection = QRect(path.boundingRect().toRect())
+                else:
+                    self.selection = QRect(QPoint(min(r.left(), r.right()), min(r.top(), r.bottom())),
+                                       QPoint(max(r.left(), r.right()), max(r.top(), r.bottom())))
+            else:
+                if self.selection_path is not None and not self.selection_path.isEmpty():
+                    orig = self._transform_orig_rect
+                    if orig and orig.width() > 0 and orig.height() > 0:
+                        sx = r.width() / orig.width()
+                        sy = r.height() / orig.height()
+                        path = QPainterPath(self._transform_orig_path)
+                        path.translate(-orig.x(), -orig.y())
+                        path = QTransform().scale(sx, sy).map(path)
+                        path.translate(r.x(), r.y())
+                        self.selection_path = path
+                self.selection = QRect(QPoint(min(r.left(), r.right()), min(r.top(), r.bottom())),
+                                   QPoint(max(r.left(), r.right()), max(r.top(), r.bottom())))
             # Гарантия: если оба невалидны — восстанавливаем оригинал
             if (self.selection is None or self.selection.isNull()) and \
                (self.selection_path is None or self.selection_path.isEmpty()):
@@ -2003,10 +2131,17 @@ class Canvas(QWidget):
         menu.addAction("Очистить", lambda: self._do_clear()).setEnabled(has_sel)
         menu.addAction("Инвертировать выделение", self.invert_selection).setEnabled(has_sel)
         menu.addSeparator()
-        # Трансформация выделения (подменю, в перспективе будут виды)
+        # Трансформация выделения (подменю)
         transform_menu = menu.addMenu("Трансформация выделения")
         transform_menu.setEnabled(has_sel)
-        transform_menu.addAction("Свободная", self._enter_transform_mode)
+        transform_menu.addAction("Свободная (масштаб)", lambda: self._enter_transform_mode(TransformType.SCALE))
+        transform_menu.addAction("Поворот", lambda: self._enter_transform_mode(TransformType.ROTATE))
+        transform_menu.addAction("Наклон", lambda: self._enter_transform_mode(TransformType.SKEW))
+        transform_menu.addAction("Деформирование", lambda: self._enter_transform_mode(TransformType.DISTORT))
+        transform_menu.addAction("Перспектива", lambda: self._enter_transform_mode(TransformType.PERSPECTIVE))
+        transform_menu.addSeparator()
+        transform_menu.addAction("Отразить по горизонтали", self._flip_selection_h)
+        transform_menu.addAction("Отразить по вертикали", self._flip_selection_v)
         menu.addSeparator()
         menu.addAction("Сбросить кисть", lambda: setattr(self, "brush_size", 8))
         menu.addAction("Масштаб 100%", lambda: self.set_zoom(1.0))
