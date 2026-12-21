@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..core.events import bus
 from ..utils.logger import ui_event
 
 
@@ -24,10 +25,8 @@ class HistoryPanel(QWidget):
     документ в это состояние через HistoryStack.goto.
     """
 
-    def __init__(self, get_doc, on_change=None) -> None:
+    def __init__(self) -> None:
         super().__init__()
-        self.get_doc = get_doc
-        self.on_change = on_change
         self._doc = None
         self._callback = None
         self.setMinimumHeight(140)
@@ -53,6 +52,14 @@ class HistoryPanel(QWidget):
         layout.addLayout(row)
         layout.addWidget(self.status)
 
+        bus.subscribe("document.active_changed", self._on_active_changed)
+
+    def _on_active_changed(self, event) -> None:
+        """При смене активного документа перерисовать панель."""
+        doc = event.data.get("doc")
+        self._bind(doc)
+        self.refresh()
+
     # --- подписка на историю активного документа ---
     def _bind(self, doc) -> None:
         """Следить за HistoryStack документа, показанного в панели."""
@@ -68,7 +75,7 @@ class HistoryPanel(QWidget):
 
     def refresh(self) -> None:
         """Перестроить список по текущему документу и его истории."""
-        self._bind(self.get_doc())
+        self._bind(self._doc)
         doc = self._doc
         self.list.blockSignals(True)
         self.list.clear()
@@ -97,11 +104,10 @@ class HistoryPanel(QWidget):
     def _after_change(self) -> None:
         """Обновить список и попросить хост перерисовать холст."""
         self.refresh()
-        if self.on_change is not None:
-            self.on_change()
+        bus.emit("document.changed")
 
     def undo(self) -> None:
-        doc = self.get_doc()
+        doc = self._doc
         if doc is not None and doc.history.undo():
             self._after_change()
             ui_event(
@@ -113,7 +119,7 @@ class HistoryPanel(QWidget):
             )
 
     def redo(self) -> None:
-        doc = self.get_doc()
+        doc = self._doc
         if doc is not None and doc.history.redo():
             self._after_change()
             ui_event(
@@ -125,7 +131,7 @@ class HistoryPanel(QWidget):
             )
 
     def _on_item_clicked(self, item: QListWidgetItem) -> None:
-        doc = self.get_doc()
+        doc = self._doc
         if doc is None or item is None:
             return
         target = int(item.data(Qt.UserRole))

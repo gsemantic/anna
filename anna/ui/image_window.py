@@ -120,7 +120,9 @@ class ImageWindow(QMainWindow):
 
         self._build_menu()
         self._build_fullscreen_shortcut()
-        self._build_zoom_shortcuts()
+        from .zoom_utils import install_zoom_shortcuts
+
+        install_zoom_shortcuts(self, self._zoom_in, self._zoom_out)
         self.apply_theme(theme)
         if self.doc is not None:
             self.canvas._fit_to_view()
@@ -483,17 +485,10 @@ class ImageWindow(QMainWindow):
 
     def _build_fullscreen_shortcut(self) -> None:
         """Глобальный хоткей F11 для окна (работает при любом фокусе)."""
-        self._fs_shortcut = QShortcut(QKeySequence(Qt.Key_F11), self)
-        self._fs_shortcut.activated.connect(self.toggle_fullscreen)
+        QShortcut(QKeySequence(Qt.Key_F11), self).activated.connect(self.toggle_fullscreen)
+        from .zoom_utils import install_zoom_shortcuts
 
-    def _build_zoom_shortcuts(self) -> None:
-        """Глобальные хоткеи масштабирования документа: Ctrl++ / Ctrl+-."""
-        for seq in ("Ctrl++", "Ctrl+=", "Ctrl+Shift++", "Ctrl+Shift+="):
-            sc = QShortcut(QKeySequence(seq), self)
-            sc.activated.connect(self._zoom_in)
-        for seq in ("Ctrl+-", "Ctrl+_", "Ctrl+Shift+-"):
-            sc = QShortcut(QKeySequence(seq), self)
-            sc.activated.connect(self._zoom_out)
+        install_zoom_shortcuts(self, self._zoom_in, self._zoom_out)
 
     def _zoom_in(self) -> None:
         if self.canvas is not None:

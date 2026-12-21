@@ -31,6 +31,25 @@ from ..images.history import (
 from ..core.settings import get_settings
 from ..utils.logger import ui_event
 from .guides import Guide
+from .tools import (
+    BlurTool,
+    BrushTool,
+    CloneTool,
+    CropTool,
+    GradientTool,
+    HandTool,
+    MagicWandTool,
+    PaintBucketTool,
+    PenTool,
+    PickerTool,
+    SelectEllipseTool,
+    SelectLassoTool,
+    SelectPolygonTool,
+    SelectPolyLassoTool,
+    SelectRectTool,
+    ShapeTool,
+    Tool,
+)
 
 # Минимальный размер перетаскивания выделения (px экрана) и минимальный
 # размер прямоугольника выделения (px изображения), иначе кликают без движения.
@@ -75,6 +94,9 @@ class Canvas(QWidget):
         super().__init__()
         self.document = document
         self.tool = "hand"  # select, brush, eraser, picker, hand
+        self._tools: dict[str, Tool] = {}
+        self._active_tool: Tool | None = None
+        self._init_tools()
         self.brush_color = QColor(255, 0, 0)
         self.brush_size = 8
         self._drawing = False
@@ -90,7 +112,7 @@ class Canvas(QWidget):
         self._zoom = 1.0
         # Смещение изображения внутри виджета (для панорамирования).
         self._pan_offset = QPoint(0, 0)
-        self._pixmap: QPixmap | None = None
+        self._init_tools()
         # Колбэк для дополнения контекстного меню (слоевые операции и т.п.)
         self.context_menu_builder = None
         # Перетаскивание слоя
@@ -185,6 +207,32 @@ class Canvas(QWidget):
             self._marching_ants_timer.stop()
         except RuntimeError:
             pass
+
+    def _init_tools(self) -> None:
+        """Создать и зарегистрировать все инструменты."""
+        self._tools["hand"] = HandTool(self)
+        self._tools["picker"] = PickerTool(self)
+        brush = BrushTool(self)
+        self._tools["brush"] = brush
+        self._tools["eraser"] = brush
+        self._tools["crop"] = CropTool(self)
+        self._tools["blur"] = BlurTool(self)
+        clone_tool = CloneTool(self)
+        self._tools["clone"] = clone_tool
+        self._tools["heal"] = clone_tool
+        self._tools["gradient"] = GradientTool(self)
+        self._tools["pen"] = PenTool(self)
+        self._tools["shape"] = ShapeTool(self)
+        self._tools["select"] = SelectRectTool(self)
+        self._tools["select_rect"] = SelectRectTool(self)
+        self._tools["select_ellipse"] = SelectEllipseTool(self)
+        for name in ("select_triangle", "select_star", "select_hexagon"):
+            self._tools[name] = SelectPolygonTool(self)
+        self._tools["select_lasso"] = SelectLassoTool(self)
+        self._tools["select_poly_lasso"] = SelectPolyLassoTool(self)
+        self._tools["select_magic_wand"] = MagicWandTool(self)
+        self._tools["paint_bucket"] = PaintBucketTool(self)
+        self._active_tool = self._tools["hand"]
 
     def set_grid_color(self, color: QColor) -> None:
         """Установить цвет сетки (вызывается из ImageWindow при смене темы).
@@ -303,8 +351,6 @@ class Canvas(QWidget):
 
     def paintEvent(self, event) -> None:  # noqa: N802
         """Отрисовка pixmap со смещением и выделения."""
-        import sys
-        print(f"PAINT: mode={self._transform_mode}, sel_valid={self.selection is not None and not self.selection.isNull()}, path_valid={self.selection_path is not None and not self.selection_path.isEmpty()}", file=sys.stderr)
         painter = QPainter(self)
         # Фон (рабочая область)
         painter.fillRect(self.rect(), QColor(60, 60, 60))
@@ -557,6 +603,14 @@ class Canvas(QWidget):
 
     def set_tool(self, tool: str) -> None:
         self.tool = tool
+        # Деактивировать старый инструмент
+        if self._active_tool is not None:
+            self._active_tool.deactivate()
+        # Активировать новый (из реестра или fallback)
+        new_tool = self._tools.get(tool)
+        self._active_tool = new_tool
+        if new_tool is not None:
+            new_tool.activate()
         # Сброс временных данных предыдущего инструмента
         self._lasso_points = []
         self._poly_points = []
@@ -616,7 +670,13 @@ class Canvas(QWidget):
         # Сбрасываем флаг клика снаружи при любом новом нажатии
         self._clicked_outside_transform = False
         if self._transform_mode and self._transform_rect is not None:
-            # Проверяем, кликнули ли по ручке
+            # ПКМ (контекстное меню): выходим из трансформации, контур становится
+            # видимым. Блокируем инструмент (accept), меню открываем здесь же.
+            if event.button() == Qt.RightButton:
+                self._exit_transform_mode(apply=True)
+                event.accept()
+                return
+            # ЛКМ: проверяем, кликнули ли по ручке
             handle = self._hit_transform_handle(event.position().toPoint())
             if handle >= 0:
                 self._transform_drag_handle = handle
@@ -625,6 +685,7 @@ class Canvas(QWidget):
                 if self._transform_type == TransformType.ROTATE:
                     self._transform_rotation_start = 0.0
                     self._transform_rotation_base = self._transform_rotation
+                    self._transform_rotation_captured = False
                 event.accept()
                 return
             # Клик внутри рамки — перемещение всей рамки
@@ -638,6 +699,13 @@ class Canvas(QWidget):
             # Клик снаружи — выходим из трансформации, применяем изменения к выделению
             self._exit_transform_mode(apply=True)
             self._clicked_outside_transform = True  # флаг для mouseReleaseEvent
+            # Следующий press инструмента поглощаем, чтобы выделение не
+            # "отпрыгивало" к точке курсора после завершения трансформации.
+            self._skip_next_tool_action = True
+            event.accept()
+            return
+        if self._skip_next_tool_action:
+            self._skip_next_tool_action = False
             event.accept()
             return
         if not self.document:
@@ -668,147 +736,17 @@ class Canvas(QWidget):
             self._cache_base_and_layer()
             self.setCursor(Qt.ClosedHandCursor)
             return
-        if self.tool == "hand":
-            self._panning = True
-            self._pan_start = event.position().toPoint()
-            self.setCursor(Qt.ClosedHandCursor)
-            return
-        if self.tool == "picker":
-            self._pick_color(pos)
-            return
-        if self.tool == "crop":
-            # Есть выделение — обрезаем по нему; иначе начинаем обычное
-            # прямоугольное выделение (как select_rect), чтобы было что обрезать.
-            if self.selection is not None and not self.selection.isNull():
-                self.crop_to_selection()
-                return
-            self._selecting = True
-            self._sel_moved = False
-            self._sel_press_screen = event.position().toPoint()
-            self._sel_start = pos
-            self._sel_end = pos
-            self.selection = None
-            self.update()
-            return
-        if self.tool in ("select", "select_rect", "select_triangle", "select_star", "select_hexagon"):
-            if self._selection_mode == "new":
-                self._save_selection_path()
-            else:
-                # При add/subtract не сбрасываем selection — старый контур остаётся видимым
-                if self.selection_path is not None:
-                    self._saved_selection_path = QPainterPath(self.selection_path)
-                elif self.selection is not None and not self.selection.isNull():
-                    path = QPainterPath()
-                    path.addRect(QRectF(self.selection))
-                    self._saved_selection_path = path
-                else:
-                    self._saved_selection_path = None
-            self._selecting = True
-            self._sel_moved = False
-            self._sel_press_screen = event.position().toPoint()
-            self._sel_start = pos
-            self._sel_end = pos
-            self.selection = None
-            self.update()
-            return
-        if self.tool == "select_ellipse":
-            if self._selection_mode == "new":
-                self._save_selection_path()
-            else:
-                if self.selection_path is not None:
-                    self._saved_selection_path = QPainterPath(self.selection_path)
-                elif self.selection is not None and not self.selection.isNull():
-                    path = QPainterPath()
-                    path.addRect(QRectF(self.selection))
-                    self._saved_selection_path = path
-                else:
-                    self._saved_selection_path = None
-            self._selecting = True
-            self._sel_moved = False
-            self._sel_press_screen = event.position().toPoint()
-            self._sel_start = pos
-            self._sel_end = pos
-            self.selection = None
-            self.update()
-            return
-        if self.tool == "select_lasso":
-            self._lasso_points = [pos]
-            self.update()
-            return
-        if self.tool == "select_poly_lasso":
-            # Каждый клик добавляет вершину; клик рядом с первой — замыкает
-            if self._poly_points:
-                first = self._poly_points[0]
-                if abs(pos.x() - first.x()) < 6 and abs(pos.y() - first.y()) < 6 and len(self._poly_points) >= 3:
-                    # Замыкаем
-                    self._finish_poly_lasso()
-                    return
-            self._poly_points.append(pos)
-            self.update()
+        # Делегирование зарегистрированному инструменту
+        if self._active_tool is not None and self.tool in self._tools:
+            self._active_tool.mousePressEvent(event)
             return
         if self.tool == "select_magic_wand":
             self._magic_wand_select(pos)
-            return
-        if self.tool in ("brush", "eraser"):
-            self._begin_history("Ластик" if self.tool == "eraser" else "Кисть", merge_key="brush")
-            self._drawing = True
-            self._last = pos
-            self._paint(pos, pos)
             return
         if self.tool == "paint_bucket":
             self._begin_history("Заливка")
             self._flood_fill(pos)
             self._commit_history()
-            return
-        if self.tool == "pen":
-            self._pen_points = [pos]
-            self.update()
-            return
-        if self.tool == "shape":
-            # Первая точка — старт фигуры; вторая (drag) — размер
-            self._shape_start = pos
-            self._shape_end = pos
-            self.update()
-            return
-        if self.tool == "text":
-            self._insert_text(pos)
-            return
-        if self.tool == "gradient":
-            if event.modifiers() & Qt.AltModifier:
-                self._gradient_p1 = pos
-            else:
-                if self._gradient_p1 is None:
-                    self._gradient_p1 = pos
-                else:
-                    self._begin_history("Градиент")
-                    self._apply_gradient(self._gradient_p1, pos)
-                    self._commit_history()
-                    self._gradient_p1 = None
-            self.update()
-            return
-        if self.tool == "blur":
-            self._begin_history("Размытие", merge_key="blur")
-            self._drawing = True
-            self._last = pos
-            self._blur_paint(pos, pos)
-            return
-        if self.tool in ("clone", "heal"):
-            if event.modifiers() & Qt.AltModifier:
-                # Определяем источник штампа
-                self._clone_source = pos
-                self.update()
-            else:
-                # Штампуем от источника к текущей позиции
-                self._begin_history("Исцеление" if self.tool == "heal" else "Штамп")
-                if self._clone_source is not None:
-                    self._clone_stamp(self._clone_source, pos, heal=(self.tool == "heal"))
-                else:
-                    self._clone_stamp(pos + QPoint(4, 4), pos, heal=(self.tool == "heal"))
-                self._commit_history()
-            return
-        if self.tool == "zoom":
-            # Клик — зум к точке (в сторону увеличения)
-            self.zoom_in()
             return
         super().mousePressEvent(event)
 
@@ -816,9 +754,15 @@ class Canvas(QWidget):
         # После клика снаружи рамки трансформации — игнорируем перемещения
         if self._clicked_outside_transform:
             return
-        # Перетаскивание ручки трансформации
+        if self._skip_next_tool_action:
+            return
+        # Перетаскивание ручки трансформации (должно быть до делегирования инструменту)
         if self._transform_mode and self._transform_drag_handle != -1 and self._transform_drag_start is not None:
             self._drag_transform_handle(event.position().toPoint())
+            return
+        # Делегирование зарегистрированному инструменту
+        if self._active_tool is not None and self.tool in self._tools:
+            self._active_tool.mouseMoveEvent(event)
             return
         if self._dragging_guide_idx >= 0:
             self._move_dragging_guide(event.position().toPoint())
@@ -827,66 +771,6 @@ class Canvas(QWidget):
             pos = self._to_image_pos(event.position().toPoint())
             self._drag_ox = pos.x() - self._move_start_doc.x()
             self._drag_oy = pos.y() - self._move_start_doc.y()
-            self.update()
-            return
-        if self._panning and self._pan_start is not None:
-            delta = event.position().toPoint() - self._pan_start
-            self._pan_offset += delta
-            self._pan_start = event.position().toPoint()
-            self.update()
-            self.viewChanged.emit()
-            return
-        pos = self._to_image_pos(event.position().toPoint())
-        if self._drawing and self._last is not None:
-            if self.tool == "blur":
-                self._blur_paint(self._last, pos)
-            else:
-                self._paint(self._last, pos)
-            self._last = pos
-            return
-        if getattr(self, "_selecting", False):
-            if self._sel_press_screen is not None and not self._sel_moved:
-                delta = event.position().toPoint() - self._sel_press_screen
-                if (
-                    abs(delta.x()) < SELECT_MIN_DRAG_PX
-                    and abs(delta.y()) < SELECT_MIN_DRAG_PX
-                ):
-                    return
-                self._sel_moved = True
-            self._sel_end = pos
-            if self._sel_start is not None and (event.modifiers() & Qt.ShiftModifier):
-                # Сохраняем пропорции: квадратное выделение
-                dx = self._sel_end.x() - self._sel_start.x()
-                dy = self._sel_end.y() - self._sel_start.y()
-                side = max(abs(dx), abs(dy))
-                self._sel_end = QPoint(
-                    self._sel_start.x() + (side if dx >= 0 else -side),
-                    self._sel_start.y() + (side if dy >= 0 else -side),
-                )
-            self._draw_selection()
-            return
-        if self.tool == "select_lasso" and self._lasso_points:
-            last = self._lasso_points[-1]
-            if (pos.x() - last.x()) ** 2 + (pos.y() - last.y()) ** 2 >= 4:
-                self._lasso_points.append(pos)
-                self.update()
-            return
-        if self.tool == "select_poly_lasso" and self._poly_points:
-            # Движение только обновляет предпросмотр; точки добавляются по клику
-            self.update()
-            return
-        if self.tool == "pen" and self._pen_points:
-            last = self._pen_points[-1]
-            if (pos.x() - last.x()) ** 2 + (pos.y() - last.y()) ** 2 >= 4:
-                self._pen_points.append(pos)
-                self.update()
-            return
-        if self.tool == "shape" and getattr(self, "_shape_start", None) is not None:
-            self._shape_end = pos
-            self.update()
-            return
-        if self.tool == "gradient" and self._gradient_p1 is not None:
-            self._gradient_preview_pos = pos
             self.update()
             return
         super().mouseMoveEvent(event)
@@ -907,6 +791,10 @@ class Canvas(QWidget):
                 return
             # Клик вне ручки — не выходим из режима (применить — Enter или двойной клик)
             event.accept()
+            return
+        # Делегирование зарегистрированному инструменту
+        if self._active_tool is not None and self.tool in self._tools:
+            self._active_tool.mouseReleaseEvent(event)
             return
         if self._dragging_guide_idx >= 0:
             idx = self._dragging_guide_idx
@@ -939,112 +827,6 @@ class Canvas(QWidget):
             self.refresh()
             self._commit_history()
             self.layerMoved.emit()
-            return
-        if self._panning:
-            self._panning = False
-            self._pan_start = None
-            self.setCursor(Qt.OpenHandCursor)
-            return
-        if self._drawing:
-            self._drawing = False
-            self._last = None
-            # Финальная сглаженная перерисовка после серии быстрых мазков.
-            self.refresh()
-            self._commit_history()
-            return
-        if getattr(self, "_selecting", False):
-            self._selecting = False
-            self._sel_press_screen = None
-
-            # Строим новый путь и bounding rect
-            new_path: QPainterPath | None = None
-            new_rect: QRect | None = None
-
-            if self.tool == "select_ellipse":
-                rect = self._ellipse_select_rect()
-                if rect is not None:
-                    new_rect = QRect(rect.normalized())
-                    path = QPainterPath()
-                    path.addEllipse(QRectF(new_rect))
-                    new_path = path
-
-            elif self.tool in ("select_triangle", "select_star", "select_hexagon"):
-                rect: QRect | None = None
-                if (
-                    self._sel_moved
-                    and self._sel_start is not None
-                    and self._sel_end is not None
-                ):
-                    x0, x1 = sorted((self._sel_start.x(), self._sel_end.x()))
-                    y0, y1 = sorted((self._sel_start.y(), self._sel_end.y()))
-                    rect = self._clamp_rect(QRect(x0, y0, x1 - x0, y1 - y0))
-                    if rect.width() < SELECT_MIN_SIZE_PX or rect.height() < SELECT_MIN_SIZE_PX:
-                        rect = None
-                if rect is not None:
-                    new_rect = rect
-                    new_path = self._make_shape_path(self.tool, rect)
-
-            else:
-                # Прямоугольное выделение (select / select_rect / crop)
-                rect: QRect | None = None
-                if (
-                    self._sel_moved
-                    and self._sel_start is not None
-                    and self._sel_end is not None
-                ):
-                    x0, x1 = sorted((self._sel_start.x(), self._sel_end.x()))
-                    y0, y1 = sorted((self._sel_start.y(), self._sel_end.y()))
-                    rect = self._clamp_rect(QRect(x0, y0, x1 - x0, y1 - y0))
-                    if rect.width() < SELECT_MIN_SIZE_PX or rect.height() < SELECT_MIN_SIZE_PX:
-                        rect = None
-                if rect is not None:
-                    new_rect = rect
-                    path = QPainterPath()
-                    path.addRect(QRectF(rect))
-                    new_path = path
-
-            # Комбинируем с сохранённым выделением (add / subtract)
-            if new_path is not None:
-                if self._selection_mode == "add" and self._saved_selection_path is not None:
-                    new_path = self._saved_selection_path.united(new_path)
-                elif self._selection_mode == "subtract" and self._saved_selection_path is not None:
-                    new_path = self._saved_selection_path.subtracted(new_path)
-                self.selection = QRect(new_path.boundingRect().toRect())
-                self.selection_path = new_path
-                self._selection_mask = None
-            else:
-                self.selection = None
-                self.selection_path = None
-                self._selection_mask = None
-            self._saved_selection_path = None
-            self._sel_moved = False
-            self.update()
-            return
-        if self.tool == "select_lasso":
-            self._finish_lasso()
-            return
-        if self.tool == "select_poly_lasso":
-            # Отпускание — если точек >= 3, замыкаем; иначе ждём
-            if len(self._poly_points) >= 3:
-                self._finish_poly_lasso()
-            return
-        if self.tool == "pen":
-            self._begin_history("Перо")
-            self._finish_pen()
-            self._commit_history()
-            return
-        if self.tool == "shape":
-            self._begin_history("Фигура")
-            self._finish_shape()
-            self._commit_history()
-            return
-        if self.tool in ("clone", "heal"):
-            # Клик без Alt — уже обработан в press; здесь только сброс состояния
-            if not (event.modifiers() & Qt.AltModifier):
-                pass
-            return
-        if self.tool == "zoom":
-            # Отпускание — ничего
             return
         super().mouseReleaseEvent(event)
 
@@ -1607,10 +1389,11 @@ class Canvas(QWidget):
         sy = (screen_pos.y() - oy) / z
         angle = math.degrees(math.atan2(sy - cy, sx - cx))
 
-        # Запоминаем угол на момент первого drag-кадра
-        if not hasattr(self, '_transform_rotation_start') or self._transform_rotation_start == 0.0:
+        # Запоминаем угол на момент первого drag-кадра (только один раз)
+        if not getattr(self, '_transform_rotation_captured', False):
             self._transform_rotation_start = angle
             self._transform_rotation_base = self._transform_rotation
+            self._transform_rotation_captured = True
 
         # Текущий поворот = базовый + смещение от стартового
         delta = angle - self._transform_rotation_start
@@ -1653,6 +1436,7 @@ class Canvas(QWidget):
         self._transform_mode = True
         self._transform_drag_handle = -1
         self._transform_drag_start = None
+        self._skip_next_tool_action = False
         self.update()
         ui_event("canvas.transform_enter", bbox=list((rect.x(), rect.y(),
                   rect.x() + rect.width(), rect.y() + rect.height())))
@@ -1685,16 +1469,16 @@ class Canvas(QWidget):
             if (self.selection is None or self.selection.isNull()) and \
                (self.selection_path is None or self.selection_path.isEmpty()):
                 self.selection = QRect(self._transform_orig_rect)
+            # Сброс маски — после apply маска невалидна (размер изменился)
+            self._selection_mask = None
         elif not apply:
             # Отмена: восстанавливаем исходное выделение
             if self._transform_orig_path is not None:
                 self.selection_path = QPainterPath(self._transform_orig_path)
             if self._transform_orig_rect is not None:
                 self.selection = QRect(self._transform_orig_rect)
-        import sys
-        print(f"DBG exit: apply={apply}, sel={self.selection is not None and not self.selection.isNull()}, "
-              f"path={self.selection_path is not None and not self.selection_path.isEmpty()}",
-              file=sys.stderr)
+            # Восстанавливаем оригинальную маску (для magic wand и т.п.)
+            self._selection_mask = self._transform_saved_mask
         self._cancel_transform()
 
     def _cancel_transform(self) -> None:
@@ -1710,10 +1494,10 @@ class Canvas(QWidget):
         self._transform_rotation = 0.0
         self._transform_rotation_start = 0.0
         self._transform_rotation_base = 0.0
+        self._transform_rotation_captured = False
         self._clicked_outside_transform = False
         self._selecting = False
         self._drawing = False
-        self._selection_mask = None
         self._transform_saved_mask = None
         self.update()
 
@@ -1897,38 +1681,10 @@ class Canvas(QWidget):
         self._commit_history()
 
     def _paint(self, p0: QPoint, p1: QPoint) -> None:
-        """Рисование линии на активном слое (через QImage, без QPainter на PIL).
-
-        Координаты p0, p1 — в системе документа (absolute). Слой может быть
-        сдвинут на (layer.x, layer.y), поэтому перед рисованием вычитаем
-        смещение слоя, иначе мазок «уплывёт» относительно курсора.
-        """
-        if not self.document:
-            return
-        layer = self.document.layers[self.document.active]
-        # Пересчитываем координаты в систему слоя
-        p0 = QPoint(p0.x() - layer.x, p0.y() - layer.y)
-        p1 = QPoint(p1.x() - layer.x, p1.y() - layer.y)
-        img = layer.image.convert("RGBA")
-        qimg = QImage(
-            img.tobytes("raw", "RGBA"), img.width, img.height, QImage.Format_RGBA8888
-        ).copy()
-        painter = QPainter(qimg)
-        pen = QPen(self.brush_color, self.brush_size, Qt.SolidLine, Qt.RoundCap)
-        if self.tool == "eraser":
-            pen.setColor(QColor(0, 0, 0, 0))
-            painter.setCompositionMode(QPainter.CompositionMode_Source)
-        painter.setPen(pen)
-        painter.drawLine(p0, p1)
-        painter.end()
-        ptr = qimg.constBits()
-        from PIL import Image as PILImage
-
-        layer.image = PILImage.frombytes(
-            "RGBA", (qimg.width(), qimg.height()), bytes(ptr)
-        )
-        # Во время мазка не сглаживаем масштаб: это заметно ускоряет перерисовку.
-        self.refresh(smooth=not self._drawing)
+        """Устарел — вынесено в BrushTool. Прокси для обратной совместимости."""
+        brush = self._tools.get("brush")
+        if brush is not None:
+            brush._paint(p0, p1)
 
     def _ellipse_select_rect(self) -> QRect | None:
         """Прямоугольник, вписывающий эллипс выделения."""
@@ -1988,152 +1744,48 @@ class Canvas(QWidget):
         return None
 
     def _finish_lasso(self) -> None:
-        """Завершить свободное лассо: собрать контур в QPainterPath."""
-        if len(self._lasso_points) < 3:
-            self._lasso_points = []
-            self.update()
-            return
-        path = QPainterPath()
-        path.moveTo(self._lasso_points[0])
-        for p in self._lasso_points[1:]:
-            path.lineTo(p)
-        path.closeSubpath()
-        self.selection_path = path
-        self.selection = path.boundingRect().toRect()
-        self._selection_mask = None
-        self._lasso_points = []
-        self.update()
+        """Устарел — вынесено в SelectLassoTool."""
+        tool = self._tools.get("select_lasso")
+        if tool is not None:
+            tool._finish()
 
     def _finish_poly_lasso(self, pos: QPoint | None = None) -> None:
-        """Завершить полигональное лассо: замкнуть контур и выстроить path."""
-        pts = self._poly_points
-        if pos is not None and pos not in pts:
-            pts = pts + [pos]
-        if len(pts) < 3:
-            self._poly_points = []
-            self.update()
-            return
-        path = QPainterPath()
-        path.moveTo(pts[0])
-        for p in pts[1:]:
-            path.lineTo(p)
-        path.closeSubpath()
-        self.selection_path = path
-        self.selection = path.boundingRect().toRect()
-        self._selection_mask = None
-        self._poly_points = []
-        self.update()
+        """Устарел — вынесено в SelectPolyLassoTool."""
+        tool = self._tools.get("select_poly_lasso")
+        if tool is not None:
+            tool._finish()
 
     def _magic_wand_select(self, pos: QPoint) -> None:
-        """Магическая палочка: flood-fill по толу от пикселя под курсором."""
-        if not self.document:
-            return
-        flat = self.document.flattened().convert("RGBA")
-        if not (0 <= pos.x() < flat.width and 0 <= pos.y() < flat.height):
-            return
-        r, g, b, a = flat.getpixel((pos.x(), pos.y()))
-        mask = self._flood_mask(flat, pos.x(), pos.y(), r, g, b, a, self.magic_tolerance)
-        # Сохраняем как path + bounding rect
-        if mask is None or mask.size == (0, 0):
-            return
-        # Для отображения и crop_to_selection нужен bbox самой маски, а не
-        # весь холст: иначе рамка выделения охватывает всё изображение.
-        bbox = mask.getbbox()
-        if bbox is None:
-            self._selection_mask = None
-            return
-        self.selection = QRect(bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1])
-        # Строим контур маски для отображения
-        path = self._mask_to_path(mask)
-        if path is not None:
-            self.selection_path = path
-        else:
-            self.selection_path = None
-        # Сохраняем маску для операций (clear, crop)
-        self._selection_mask = mask
-        self.update()
+        """Устарел — используется MagicWandTool. Прокси для обратной совместимости."""
+        tool = self._tools.get("select_magic_wand")
+        if tool is not None:
+            from unittest.mock import Mock
+            evt = Mock()
+            evt.position.return_value.toPoint.return_value = pos
+            tool.mousePressEvent(evt)
 
     @staticmethod
     def _flood_mask(img, sx, sy, r, g, b, a, tol):
-        """Flood-fill mask (PIL) от точки (sx, sy) с порогом tol на канал.
-
-        Использует cv2.floodFill — C-реализация, O(area), без фризов.
-        """
-        import cv2
-        import numpy as np
-
-        w, h = img.size
-        if sx < 0 or sy < 0 or sx >= w or sy >= h:
-            return None
-        arr = np.array(img.convert("RGBA"), dtype=np.uint8)
-        # OpenCV floodFill принимает 1- или 3-канальное изображение.
-        # Конвертируем RGBA → BGR (cv2 использует BGR)
-        arr_bgr = cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR)
-        lo = (tol, tol, tol)
-        hi = (tol, tol, tol)
-        mask = np.zeros((h + 2, w + 2), dtype=np.uint8)
-        seed = (sx, sy)
-        _, _, _, _ = cv2.floodFill(
-            arr_bgr, mask, seed, (255, 255, 255),
-            lo, hi,
-            cv2.FLOODFILL_MASK_ONLY,
-        )
-        # mask[1:-1, 1:-1] — без дополнительной рамки OpenCV
-        data = (mask[1:-1, 1:-1] * 255).tobytes()
-        return PILImage.frombytes("L", (w, h), data)
+        """Устарел — вынесено в tools.magic.flood_mask."""
+        from .tools.magic import flood_mask as _fm
+        return _fm(img, sx, sy, r, g, b, a, tol)
 
     @staticmethod
     def _mask_to_path(mask: PILImage.Image) -> QPainterPath | None:
-        """Построить QPainterPath по контуру бинарной маски (L).
-
-        Использует cv2.findContours. O(n) быстрее и надёжнее ручного
-        Moore-Neighbor tracing.
-        """
-        import cv2
-        import numpy as np
-
-        arr = np.asarray(mask, dtype=np.uint8)
-        if arr.max() == 0:
-            return None
-
-        contours, _ = cv2.findContours(arr, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-        if not contours:
-            return None
-        # Берём самый большой по площади контур (внешняя граница маски)
-        c = max(contours, key=cv2.contourArea)
-        # c: shape (N, 1, 2) → (N, 2)
-        pts = c[:, 0, :]
-        if len(pts) < 3:
-            return None
-
-        path = QPainterPath()
-        path.moveTo(int(pts[0, 0]), int(pts[0, 1]))
-        for i in range(1, len(pts)):
-            path.lineTo(int(pts[i, 0]), int(pts[i, 1]))
-        path.closeSubpath()
-        return path
+        """Устарел — вынесено в tools.magic.mask_to_path."""
+        from .tools.magic import mask_to_path as _mtp
+        return _mtp(mask)
 
     def _flood_fill(self, pos: QPoint) -> None:
-        """Заливка цветом кисти (paint_bucket) на активном слое."""
-        if not self.document:
-            return
-        layer = self.document.layers[self.document.active]
-        img = layer.image.convert("RGBA")
-        lx, ly = pos.x() - layer.x, pos.y() - layer.y
-        if not (0 <= lx < img.width and 0 <= ly < img.height):
-            return
-        cr, cg, cb, ca = img.getpixel((lx, ly))
-        mask = self._flood_mask(img, lx, ly, cr, cg, cb, ca, self.magic_tolerance)
-        if mask is None:
-            return
-        color = self.brush_color
-        fill = PILImage.new("RGBA", img.size, (color.red(), color.green(), color.blue(), 255))
-        img = img.copy()
-        img.paste(fill, (0, 0), mask)
-        layer.image = img
-        self.refresh()
+        """Устарел — используется PaintBucketTool. Прокси для обратной совместимости."""
+        tool = self._tools.get("paint_bucket")
+        if tool is not None:
+            from unittest.mock import Mock
+            evt = Mock()
+            evt.position.return_value.toPoint.return_value = pos
+            tool.mousePressEvent(evt)
 
-    def _finish_pen(self) -> None:
+    def zoom_in(self) -> None:
         """Рисование контура пером на активном слое (полилиния)."""
         if len(self._pen_points) < 2:
             self._pen_points = []
@@ -2158,135 +1810,41 @@ class Canvas(QWidget):
         self.refresh()
 
     def _finish_shape(self) -> None:
-        """Рисование фигуры (прямоугольник/линия) на активном слое."""
-        start = getattr(self, "_shape_start", None)
-        end = getattr(self, "_shape_end", None)
-        if start is None or end is None or not self.document:
-            return
-        layer = self.document.layers[self.document.active]
-        img = layer.image.convert("RGBA")
-        qimg = QImage(img.tobytes("raw", "RGBA"), img.width, img.height, QImage.Format_RGBA8888).copy()
-        painter = QPainter(qimg)
-        pen = QPen(self.brush_color, self.brush_size, Qt.SolidLine)
-        painter.setPen(pen)
-        s = QPoint(start.x() - layer.x, start.y() - layer.y)
-        e = QPoint(end.x() - layer.x, end.y() - layer.y)
-        if abs(e.x() - s.x()) > 2 and abs(e.y() - s.y()) > 2:
-            # Прямоугольник (открытый контур)
-            rect = QRect(s, e).normalized()
-            painter.drawRect(rect)
-        else:
-            painter.drawLine(s, e)
-        painter.end()
-        layer.image = PILImage.frombytes("RGBA", (qimg.width(), qimg.height()), bytes(qimg.constBits()))
-        self.refresh()
+        """Устарел — вынесено в ShapeTool. Прокси для обратной совместимости."""
+        tool = self._tools.get("shape")
+        if tool is not None:
+            tool._start = getattr(self, "_shape_start", None)
+            tool._end = getattr(self, "_shape_end", None)
+            tool._finish()
+            self._shape_start = None
+            self._shape_end = None
 
     def _insert_text(self, pos: QPoint) -> None:
-        """Вставить текст как новый слой."""
-        if not self.document:
-            return
-        text, ok = QInputDialog.getText(self, "Текст", "Введите текст:")
-        if not ok or not text:
-            return
-        self._begin_history("Текст")
-        from PIL import ImageDraw, ImageFont
-
-        layer = self.document.layers[self.document.active]
-        base = layer.image.convert("RGBA")
-        draw = ImageDraw.Draw(base)
-        try:
-            font = ImageFont.truetype("DejaVuSans.ttf", 24)
-        except Exception:
-            font = ImageFont.load_default()
-        x = max(0, pos.x() - layer.x)
-        y = max(0, pos.y() - layer.y)
-        color = (self.brush_color.red(), self.brush_color.green(), self.brush_color.blue(), 255)
-        draw.text((x, y), text, font=font, fill=color)
-        layer.image = base
-        self.refresh()
-        self._commit_history()
+        """Устарел — вынесено в TextTool. Прокси для обратной совместимости."""
+        tool = self._tools.get("text")
+        if tool is not None:
+            from unittest.mock import Mock
+            evt = Mock()
+            evt.position.return_value.toPoint.return_value = pos
+            tool.mousePressEvent(evt)
 
     def _apply_gradient(self, p1: QPoint, p2: QPoint) -> None:
-        """Линейный градиент от цвета кисти к прозрачному между двумя точками."""
-        if not self.document:
-            return
-        layer = self.document.layers[self.document.active]
-        base = layer.image.convert("RGBA")
-        w, h = base.size
-        x0 = max(0, min(w - 1, p1.x() - layer.x))
-        y0 = max(0, min(h - 1, p1.y() - layer.y))
-        x1 = max(0, min(w - 1, p2.x() - layer.x))
-        y1 = max(0, min(h - 1, p2.y() - layer.y))
-        # Строим градиент поворотной линией (линейный)
-        import math
-
-        dx = x1 - x0
-        dy = y1 - y0
-        length = math.hypot(dx, dy)
-        if length < 1:
-            return
-        # Создаём 1D градиент от кисти до прозрачного
-        grad_w = int(length) + 1
-        grad = PILImage.new("RGBA", (grad_w, 1))
-        cr, cg, cb, ca = self.brush_color.red(), self.brush_color.green(), self.brush_color.blue(), 255
-        for i in range(grad_w):
-            t = i / max(1, grad_w - 1)
-            r = int(cr * (1 - t))
-            g = int(cg * (1 - t))
-            b = int(cb * (1 - t))
-            a = int(ca * (1 - t))
-            grad.putpixel((i, 0), (r, g, b, a))
-        # Поворачиваем градиент под угол линии
-        angle = math.degrees(math.atan2(dy, dx))
-        rotated = grad.rotate(angle, expand=True, resample=PILImage.BICUBIC)
-        # Центрируем на середине p1-p2
-        rw, rh = rotated.size
-        offx = x0 + dx // 2 - rw // 2
-        offy = y0 + dy // 2 - rh // 2
-        base.alpha_composite(rotated, (offx, offy))
-        layer.image = base
-        self.refresh()
+        """Устарел — вынесено в GradientTool. Прокси для обратной совместимости."""
+        tool = self._tools.get("gradient")
+        if tool is not None:
+            tool._apply_gradient(p1, p2)
 
     def _clone_stamp(self, src: QPoint, dst: QPoint, heal: bool = False) -> None:
-        """Штамповка: копируем патч из src в dst на активном слое."""
-        if not self.document:
-            return
-        layer = self.document.layers[self.document.active]
-        img = layer.image.convert("RGBA")
-        r = max(4, self.brush_size)
-        sx0, sy0 = src.x() - layer.x - r, src.y() - layer.y - r
-        dx0, dy0 = dst.x() - layer.x - r, dst.y() - layer.y - r
-        # Патч — квадрат 2r x 2r
-        patch = img.crop((sx0, sy0, sx0 + 2 * r, sy0 + 2 * r))
-        if heal:
-            # Лёгкое сглаживание краёв
-            from PIL import ImageFilter
-
-            patch = patch.filter(ImageFilter.GaussianBlur(radius=1))
-        img.paste(patch, (dx0, dy0), patch)
-        layer.image = img
-        self.refresh()
+        """Устарел — вынесено в CloneTool. Прокси для обратной совместимости."""
+        tool = self._tools.get("clone")
+        if tool is not None:
+            tool._clone_stamp(src, dst, heal)
 
     def _blur_paint(self, p0: QPoint, p1: QPoint) -> None:
-        """Размытие области на активном слое (инструмент blur)."""
-        if not self.document:
-            return
-        from PIL import ImageFilter
-
-        layer = self.document.layers[self.document.active]
-        img = layer.image.convert("RGBA")
-        lx0 = max(0, p0.x() - layer.x - self.brush_size)
-        ly0 = max(0, p0.y() - layer.y - self.brush_size)
-        lx1 = min(img.width, p1.x() - layer.x + self.brush_size)
-        ly1 = min(img.height, p1.y() - layer.y + self.brush_size)
-        if lx1 <= lx0 or ly1 <= ly0:
-            return
-        region = img.crop((lx0, ly0, lx1, ly1)).filter(
-            ImageFilter.GaussianBlur(radius=max(1, self.brush_size // 4))
-        )
-        img.paste(region, (lx0, ly0), region)
-        layer.image = img
-        self.refresh(smooth=not self._drawing)
+        """Устарел — вынесено в BlurTool. Прокси для обратной совместимости."""
+        tool = self._tools.get("blur")
+        if tool is not None:
+            tool._blur_paint(p0, p1)
 
     def _pick_color(self, pos: QPoint) -> None:
         if not self.document:
@@ -2295,6 +1853,14 @@ class Canvas(QWidget):
         if 0 <= pos.x() < img.width and 0 <= pos.y() < img.height:
             r, g, b = img.getpixel((pos.x(), pos.y()))[:3]
             self.brush_color = QColor(r, g, b)
+
+    def _finish_pen(self) -> None:
+        """Устарел — вынесено в PenTool. Прокси для обратной совместимости."""
+        tool = self._tools.get("pen")
+        if tool is not None:
+            tool._points = list(getattr(self, "_pen_points", []))
+            tool._finish()
+            self._pen_points = []
 
     def zoom_in(self) -> None:
         """Увеличить масштаб документа."""
@@ -2366,7 +1932,7 @@ class Canvas(QWidget):
             # Escape — отменить трансформацию
             if event.key() == Qt.Key_Escape:
                 if self._transform_mode:
-                    self._exit_transform_mode(apply=True)
+                    self._exit_transform_mode(apply=False)
                     event.accept()
                     return
                 self.clear_selection()
@@ -2406,6 +1972,13 @@ class Canvas(QWidget):
         super().wheelEvent(event)
 
     def contextMenuEvent(self, event) -> None:  # noqa: N802
+        """ПКМ — контекстное меню. Если активна трансформация — выходим из неё."""
+        if self._transform_mode:
+            self._exit_transform_mode(apply=True)
+        self._show_context_menu(event.globalPos())
+
+    def _show_context_menu(self, pos) -> None:
+        """Показать контекстное меню в точке pos (глобальные координаты)."""
         menu = QMenu(self)
         history = self.document.history if self.document else None
         undo_act = menu.addAction("Отменить", self.undo)
@@ -2433,4 +2006,4 @@ class Canvas(QWidget):
         menu.addSeparator()
         if self.context_menu_builder is not None:
             self.context_menu_builder(menu)
-        menu.exec(event.globalPos())
+        menu.exec(pos)

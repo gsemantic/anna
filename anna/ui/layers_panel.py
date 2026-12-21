@@ -21,6 +21,7 @@ from ..images.history import (
     snapshots_equal,
 )
 from ..core.settings import get_settings
+from ..core.events import bus
 from ..utils.logger import ui_event
 from .clipboard import ClipData, get_clipboard, set_clipboard
 
@@ -28,10 +29,9 @@ from .clipboard import ClipData, get_clipboard, set_clipboard
 class LayersPanel(QWidget):
     """Список слоёв: добавить/удалить, видимость, порядок, копия, слияние."""
 
-    def __init__(self, get_doc, on_change=None) -> None:
+    def __init__(self) -> None:
         super().__init__()
-        self.get_doc = get_doc
-        self.on_change = on_change
+        self._doc = None
         self.setMinimumHeight(160)
         self.list = QListWidget()
         self.list.setMinimumHeight(80)
@@ -124,11 +124,18 @@ class LayersPanel(QWidget):
         lay.addWidget(self.toggle_ops_btn)
         lay.addWidget(self.ops_widget)
         self._updating = False
+        bus.subscribe("document.active_changed", self._on_active_changed)
+        self.refresh()
+
+    def _on_active_changed(self, event) -> None:
+        """При смене активного документа перерисовать панель."""
+        doc = event.data.get("doc")
+        self._doc = doc
         self.refresh()
 
     def _activate_layer_on_double_click(self, item) -> None:
         """Двойной клик по слою делает его активным (не меняя видимость)."""
-        doc = self.get_doc()
+        doc = self._doc
         if not doc or item is None:
             return
         idx = item.data(Qt.UserRole)
@@ -145,8 +152,7 @@ class LayersPanel(QWidget):
     def _changed(self) -> None:
         """Перерисовать список и холст после изменения документа."""
         self.refresh()
-        if self.on_change is not None:
-            self.on_change()
+        bus.emit("document.changed")
 
     def _history(self, doc, label: str, before) -> None:
         """Записать структурное изменение слоёв в историю документа."""
@@ -162,7 +168,7 @@ class LayersPanel(QWidget):
     def refresh(self) -> None:
         self.list.blockSignals(True)
         self.list.clear()
-        doc = self.get_doc()
+        doc = self._doc
         if doc:
             # Верхний слой показываем первым — как в графических редакторах.
             for i in range(len(doc.layers) - 1, -1, -1):
@@ -195,7 +201,7 @@ class LayersPanel(QWidget):
         return doc.layers[idx]
 
     def _on_row(self, row: int) -> None:
-        doc = self.get_doc()
+        doc = self._doc
         if not doc or row < 0:
             return
         item = self.list.item(row)
@@ -211,7 +217,7 @@ class LayersPanel(QWidget):
         """Обновить позицию активного слоя из спин-боксов."""
         if self._updating:
             return
-        doc = self.get_doc()
+        doc = self._doc
         layer = self._selected_layer(doc)
         if layer is None:
             return
@@ -221,7 +227,7 @@ class LayersPanel(QWidget):
 
     def _update_spin_from_layer(self) -> None:
         """Установить значения спин-боксов из позиции активного слоя."""
-        doc = self.get_doc()
+        doc = self._doc
         layer = self._selected_layer(doc)
         enabled = layer is not None
         self.spin_x.setEnabled(enabled)
@@ -262,7 +268,7 @@ class LayersPanel(QWidget):
 
     # --- операции ---
     def add_layer(self) -> None:
-        doc = self.get_doc()
+        doc = self._doc
         if not doc:
             return
         from PIL import Image
@@ -275,7 +281,7 @@ class LayersPanel(QWidget):
         ui_event("layers.added", count=len(doc.layers))
 
     def remove_layer(self) -> None:
-        doc = self.get_doc()
+        doc = self._doc
         if not doc or len(doc.layers) <= 1:
             return
         idx = self._current_index()
@@ -291,7 +297,7 @@ class LayersPanel(QWidget):
         ui_event("layers.removed", count=len(doc.layers), removed_idx=idx, win=getattr(doc, "path", "") or "doc")
 
     def toggle_visible(self) -> None:
-        doc = self.get_doc()
+        doc = self._doc
         layer = self._selected_layer(doc)
         if layer is None:
             return
@@ -308,7 +314,7 @@ class LayersPanel(QWidget):
         делает строку выделенной, но doc.active (и панели другого документа)
         может указывать на другой слой.
         """
-        doc = self.get_doc()
+        doc = self._doc
         if not doc or not doc.layers:
             return
         idx = self._current_index()
@@ -324,7 +330,7 @@ class LayersPanel(QWidget):
 
     def copy_layer(self) -> None:
         """Запомнить слой в глобальный буфер (со всеми параметрами)."""
-        doc = self.get_doc()
+        doc = self._doc
         src = self._selected_layer(doc)
         if src is None:
             return
@@ -346,7 +352,7 @@ class LayersPanel(QWidget):
         Если изображение другого размера — масштабируем к размеру слоя,
         позицию корректируем, чтобы слой не ушёл за границы.
         """
-        doc = self.get_doc()
+        doc = self._doc
         clip = get_clipboard()
         if not doc or clip is None:
             return
@@ -387,7 +393,7 @@ class LayersPanel(QWidget):
         ui_event("layers.pasted", layer=new_layer.name, at=idx + 1)
 
     def duplicate_layer(self) -> None:
-        doc = self.get_doc()
+        doc = self._doc
         if not doc or not doc.layers:
             return
         idx = self._current_index()
@@ -400,7 +406,7 @@ class LayersPanel(QWidget):
             ui_event("layers.duplicated", from_idx=idx)
 
     def merge_visible(self) -> None:
-        doc = self.get_doc()
+        doc = self._doc
         if not doc:
             return
         before = self._snapshot(doc)
@@ -410,7 +416,7 @@ class LayersPanel(QWidget):
             ui_event("layers.merged_visible", count=len(doc.layers))
 
     def merge_all(self) -> None:
-        doc = self.get_doc()
+        doc = self._doc
         if not doc:
             return
         before = self._snapshot(doc)
