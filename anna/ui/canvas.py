@@ -104,6 +104,7 @@ class Canvas(QWidget):
         self._init_tools()
         self.brush_color = QColor(255, 0, 0)
         self.brush_size = 8
+        self._brush_blur = 0
         self._drawing = False
         self._selecting = False
         self._sel_start: QPoint | None = None
@@ -216,6 +217,75 @@ class Canvas(QWidget):
             self._marching_ants_timer.stop()
         except RuntimeError:
             pass
+
+
+    @property
+    def brush_blur(self):
+        return self._brush_blur
+
+    @brush_blur.setter
+    def brush_blur(self, v):
+        try:
+            self._brush_blur = max(0, min(100, int(v)))
+        except (TypeError, ValueError):
+            self._brush_blur = 0
+
+    @property
+    def brush_softness(self):
+        return self._brush_blur
+
+    @brush_softness.setter
+    def brush_softness(self, v):
+        self.brush_blur = v
+
+    @property
+    def brush_hardness(self):
+        return 100 - self._brush_blur
+
+    @brush_hardness.setter
+    def brush_hardness(self, v):
+        try:
+            self._brush_blur = 100 - max(0, min(100, int(v)))
+        except (TypeError, ValueError):
+            self._brush_blur = 0
+
+    @property
+    def brush_blur_radius(self):
+        return self.brush_size * self._brush_blur / 100.0
+
+    @brush_blur_radius.setter
+    def brush_blur_radius(self, v):
+        try:
+            r = float(v)
+        except (TypeError, ValueError):
+            r = 0.0
+        size = max(1, self.brush_size)
+        pct = int(round(r / size * 100.0))
+        self._brush_blur = max(0, min(100, pct))
+
+    @property
+    def blur(self):
+        return self._brush_blur
+
+    @blur.setter
+    def blur(self, v):
+        self.brush_blur = v
+
+    @property
+    def hardness(self):
+        return 100 - self._brush_blur
+
+    @hardness.setter
+    def hardness(self, v):
+        self.brush_hardness = v
+
+    @property
+    def softness(self):
+        return self._brush_blur
+
+    @softness.setter
+    def softness(self, v):
+        self.brush_blur = v
 
     def _init_tools(self) -> None:
         """Создать и зарегистрировать все инструменты."""
@@ -2333,7 +2403,7 @@ class Canvas(QWidget):
         transform_menu.addAction("Отразить по горизонтали", self._flip_selection_h)
         transform_menu.addAction("Отразить по вертикали", self._flip_selection_v)
         menu.addSeparator()
-        menu.addAction("Сбросить кисть", lambda: setattr(self, "brush_size", 8))
+        menu.addAction("Сбросить кисть", lambda: [setattr(self, "brush_size", 8), setattr(self, "brush_blur", 0)])
         menu.addAction("Масштаб 100%", lambda: self.set_zoom(1.0))
         menu.addSeparator()
         if self.context_menu_builder is not None:

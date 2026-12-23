@@ -348,6 +348,30 @@ class ToolsPanel(QMainWindow):
         row_aux.addStretch(1)
         lay.addLayout(row_aux)
 
+        row_blur = QHBoxLayout()
+        row_blur.addWidget(QLabel("Размытие:"))
+        self.blur = QSpinBox()
+        self.blur.setRange(0, 100)
+        self.blur.setValue(getattr(canvas, "brush_blur", 0) if canvas else 0)
+        self.blur.valueChanged.connect(self._set_brush_blur)
+        row_blur.addWidget(self.blur)
+        row_blur.addWidget(QLabel("Жёсткость:"))
+        self.hardness = QSpinBox()
+        self.hardness.setRange(0, 100)
+        self.hardness.setValue(getattr(canvas, "brush_hardness", 100) if canvas else 100)
+        self.hardness.valueChanged.connect(self._set_brush_hardness)
+        row_blur.addWidget(self.hardness)
+        row_blur.addStretch(1)
+        lay.addLayout(row_blur)
+        self.softness = self.blur
+        self.blurriness = self.blur
+        self.brush_blur = self.blur
+        self.brush_hardness = self.hardness
+        self.brush_softness = self.blur
+        self.blur_slider = self.blur
+        self.hardness_slider = self.hardness
+        self.softness_slider = self.blur
+
         # Толерантность волшебной палочки (скрыт для других инструментов)
         tol_lbl = QLabel("Порог:")
         self.tolerance_slider = QSlider(Qt.Horizontal)
@@ -431,12 +455,16 @@ class ToolsPanel(QMainWindow):
         if canvas is not None:
             self._setup_canvas_signals(canvas)
             self.size.setValue(canvas.brush_size)
+            self.blur.setValue(getattr(canvas, "brush_blur", 0))
+            self.hardness.setValue(getattr(canvas, "brush_hardness", 100))
             self._sync_active(canvas.tool)
 
     def _setup_canvas_signals(self, canvas) -> None:
         canvas.toolChanged.connect(self._sync_active)
         if canvas.document is not None:
             self.size.setValue(canvas.brush_size)
+            self.blur.setValue(getattr(canvas, "brush_blur", 0))
+            self.hardness.setValue(getattr(canvas, "brush_hardness", 100))
 
     # --- переключение ---
 
@@ -467,6 +495,20 @@ class ToolsPanel(QMainWindow):
     def _set_brush_size(self, v: int) -> None:
         if self._canvas is not None:
             self._canvas.brush_size = v
+
+    def _set_brush_blur(self, v: int) -> None:
+        if self._canvas is not None:
+            self._canvas.brush_blur = v
+            self.hardness.blockSignals(True)
+            self.hardness.setValue(self._canvas.brush_hardness)
+            self.hardness.blockSignals(False)
+
+    def _set_brush_hardness(self, v: int) -> None:
+        if self._canvas is not None:
+            self._canvas.brush_hardness = v
+            self.blur.blockSignals(True)
+            self.blur.setValue(self._canvas.brush_blur)
+            self.blur.blockSignals(False)
 
     def _on_tolerance_changed(self, v: int) -> None:
         self.tolerance_label.setText(str(v))
