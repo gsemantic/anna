@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+from PySide6.QtCore import Qt
+
 from .base import Tool
 
 
 class ZoomTool(Tool):
-    """Приближение: клик увеличивает масштаб в точке клика."""
+    """Лупа: клик увеличивает масштаб, Alt+клик — уменьшает."""
 
     name = "zoom"
 
     def mousePressEvent(self, event) -> None:
-        self.canvas.zoom_in()
+        if event.modifiers() & Qt.AltModifier:
+            self.canvas.zoom_out()
+        else:
+            self.canvas.zoom_in()
         event.accept()

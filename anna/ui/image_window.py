@@ -120,9 +120,6 @@ class ImageWindow(QMainWindow):
 
         self._build_menu()
         self._build_fullscreen_shortcut()
-        from .zoom_utils import install_zoom_shortcuts
-
-        install_zoom_shortcuts(self, self._zoom_in, self._zoom_out)
         self.apply_theme(theme)
         if self.doc is not None:
             self.canvas._fit_to_view()
@@ -410,6 +407,17 @@ class ImageWindow(QMainWindow):
         file_menu.addSeparator()
         file_menu.addAction("&Закрыть", self.close, "Ctrl+W")
 
+        edit_menu = self.menuBar().addMenu("&Правка")
+        edit_menu.addAction("Отменить", lambda: self.canvas.undo() if self.canvas else None, "Ctrl+Z")
+        edit_menu.addAction("Повторить", lambda: self.canvas.redo() if self.canvas else None, "Ctrl+Shift+Z")
+        edit_menu.addSeparator()
+        edit_menu.addAction("Вырезать", lambda: self.canvas.cut_selection() if self.canvas else None, "Ctrl+X")
+        edit_menu.addAction("Копировать", lambda: self.canvas.copy_selection() if self.canvas else None, "Ctrl+C")
+        edit_menu.addAction("Вставить", lambda: self.canvas.paste_selection() if self.canvas else None, "Ctrl+V")
+        edit_menu.addSeparator()
+        edit_menu.addAction("Выделить всё", lambda: self.canvas.select_all() if self.canvas else None, "Ctrl+A")
+        edit_menu.addAction("Очистить выделение", lambda: self.canvas.clear_selection() if self.canvas else None)
+
         view_menu = self.menuBar().addMenu("&Вид")
         self._view_menu = view_menu  # удержание для тестов / внешнего доступа
         # Активный инструмент — подменю
@@ -465,15 +473,12 @@ class ImageWindow(QMainWindow):
         view_menu.addAction(act_origin_guides)
         view_menu.addSeparator()
         act_zoom_in = QAction("Увеличить масштаб", self)
-        act_zoom_in.setShortcut(QKeySequence("Ctrl++"))
         act_zoom_in.triggered.connect(self._zoom_in)
         view_menu.addAction(act_zoom_in)
         act_zoom_out = QAction("Уменьшить масштаб", self)
-        act_zoom_out.setShortcut(QKeySequence("Ctrl+-"))
         act_zoom_out.triggered.connect(self._zoom_out)
         view_menu.addAction(act_zoom_out)
         act_zoom_reset = QAction("Масштаб 100%", self)
-        act_zoom_reset.setShortcut(QKeySequence("Ctrl+0"))
         act_zoom_reset.triggered.connect(lambda: self.canvas.set_zoom(1.0) if self.canvas else None)
         view_menu.addAction(act_zoom_reset)
         view_menu.addSeparator()

@@ -50,6 +50,8 @@ from .tools import (
     SelectRectTool,
     ShapeTool,
     Tool,
+    ZoomTool,
+    TextTool,
 )
 
 # Минимальный размер перетаскивания выделения (px экрана) и минимальный
@@ -239,6 +241,8 @@ class Canvas(QWidget):
         self._tools["select_poly_lasso"] = SelectPolyLassoTool(self)
         self._tools["select_magic_wand"] = MagicWandTool(self)
         self._tools["paint_bucket"] = PaintBucketTool(self)
+        self._tools["text"] = TextTool(self)
+        self._tools["zoom"] = ZoomTool(self)
         self._active_tool = self._tools["hand"]
 
     def set_grid_color(self, color: QColor) -> None:
@@ -684,7 +688,6 @@ class Canvas(QWidget):
                 self._skip_next_tool_action = True
                 event.accept()
                 return
-            # ЛКМ: проверяем, кликнули ли по ручке
             handle = self._hit_transform_handle(event.position().toPoint())
             if handle >= 0:
                 self._transform_drag_handle = handle
@@ -840,11 +843,14 @@ class Canvas(QWidget):
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
-        """Двойной клик — применить трансформацию (как Enter)."""
+        """Двойной клик — применить трансформацию (как Enter) или делегировать инструменту."""
         if self._transform_mode:
             self._exit_transform_mode(apply=True)
             self._skip_next_tool_action = True
             event.accept()
+            return
+        if self._active_tool is not None and self.tool in self._tools:
+            self._active_tool.mouseDoubleClickEvent(event)
             return
         super().mouseDoubleClickEvent(event)
 
@@ -893,6 +899,19 @@ class Canvas(QWidget):
             painter.fillPath(outer_path, QColor(0, 0, 0, 110))
             painter.setPen(QPen(QColor(0, 200, 255), 2, Qt.DashLine))
             painter.drawPath(transform.map(self.selection_path))
+            # Рамка по bbox — чтобы после инверсии было видно «бегущие муравьи»
+            # по границе всего документа (selection_path может совпадать с краем
+            # viewport и тогда контур не виден).
+            if self.selection is not None and not self.selection.isNull():
+                br = self.selection
+                w, h = self.document.width, self.document.height
+                if br.x() <= 0 and br.y() <= 0 and br.right() >= w - 1 and br.bottom() >= h - 1:
+                    painter.drawRect(
+                        int(br.x() * z + ox),
+                        int(br.y() * z + oy),
+                        int(br.width() * z),
+                        int(br.height() * z),
+                    )
             return
         if self.selection is None or self.selection.isNull():
             return
@@ -1112,6 +1131,55 @@ class Canvas(QWidget):
             painter.restore()
             return
 
+        # --- DISTORT / PERSPECTIVE: quad-рамка с 4 ручками по углам ---
+        if self._transform_type in (TransformType.DISTORT, TransformType.PERSPECTIVE) and \
+                self._transform_quad is not None:
+            quad = self._transform_quad
+            orig = self._transform_orig_quad
+            orig_path = self._transform_orig_path
+            if orig_path is not None and not orig_path.isEmpty() and orig is not None:
+                t = QTransform()
+                QTransform.quadToQuad(QPolygonF([QPointF(p) for p in orig]),
+                                      QPolygonF([QPointF(p) for p in quad]), t)
+                path = t.map(QPainterPath(orig_path))
+                dp = [4, 4]
+                painter.save()
+                painter.translate(ox, oy)
+                painter.scale(z, z)
+                pen_b = QPen(QColor(0, 0, 0), 2, Qt.CustomDashLine)
+                pen_b.setDashPattern(dp)
+                pen_b.setDashOffset(self._marching_ants_offset)
+                painter.setPen(pen_b)
+                painter.setBrush(Qt.NoBrush)
+                painter.drawPath(path)
+                pen_w = QPen(QColor(255, 255, 255), 2, Qt.CustomDashLine)
+                pen_w.setDashPattern(dp)
+                pen_w.setDashOffset(self._marching_ants_offset + 4)
+                painter.setPen(pen_w)
+                painter.drawPath(path)
+                painter.restore()
+            qscreen = [QPoint(int(p.x() * z + ox), int(p.y() * z + oy)) for p in quad]
+            pen = QPen(QColor(0, 200, 255), 2, Qt.SolidLine)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            for a, b in zip(qscreen, qscreen[1:] + [qscreen[0]]):
+                painter.drawLine(a, b)
+            handle_size = 8
+            half = handle_size // 2
+            painter.setBrush(QColor(255, 255, 255))
+            painter.setPen(QPen(QColor(0, 150, 220), 1))
+            for pt in qscreen:
+                painter.drawRect(pt.x() - half, pt.y() - half, handle_size, handle_size)
+            painter.save()
+            painter.setPen(QColor(255, 255, 255, 180))
+            font = painter.font()
+            font.setPointSize(9)
+            painter.setFont(font)
+            type_name = TRANSFORM_NAMES.get(self._transform_type, str(self._transform_type).title())
+            painter.drawText(qscreen[0].x(), qscreen[0].y() - 10, f"{type_name}")
+            painter.restore()
+            return
+
         # --- Для остальных типов трансформации (без поворота) ---
         # 1. Затемнение снаружи рамки
         painter.fillRect(QRect(0, 0, vw, sy), overlay)
@@ -1131,6 +1199,16 @@ class Canvas(QWidget):
             path.translate(-orig.x(), -orig.y())
             path = QTransform().scale(sx_f, sy_f).map(path)
             path.translate(r.x(), r.y())
+            # Наклон (shear) для SKEW
+            if self._transform_type == TransformType.SKEW:
+                cx = r.x() + r.width() / 2.0
+                cy = r.y() + r.height() / 2.0
+                shear = QTransform()
+                shear.translate(cx, cy)
+                shear.shear(self._transform_skew_x / max(1, orig.width()),
+                            self._transform_skew_y / max(1, orig.height()))
+                shear.translate(-cx, -cy)
+                path = shear.map(path)
             dp = [4, 4]
             painter.save()
             painter.setClipRect(sx, sy, sw, sh)
@@ -1304,6 +1382,20 @@ class Canvas(QWidget):
         ox = self._pan_offset.x()
         oy = self._pan_offset.y()
         r = self._transform_rect
+
+        # Для DISTORT/PERSPECTIVE ручки — по углам quad
+        if self._transform_type in (TransformType.DISTORT, TransformType.PERSPECTIVE) and \
+                self._transform_quad is not None:
+            handle_size = 8
+            half = handle_size // 2 + 2
+            for i, p in enumerate(self._transform_quad):
+                hx = int(p.x() * z + ox)
+                hy = int(p.y() * z + oy)
+                rect = QRect(hx - half, hy - half, handle_size + 4, handle_size + 4)
+                if rect.contains(screen_pos):
+                    # возвращаем 0,2,4,6 чтобы попасть в corner_map
+                    return i * 2
+            return -1
         x = r.x()
         y = r.y()
         w = r.width()
@@ -1345,14 +1437,12 @@ class Canvas(QWidget):
         if not self._transform_rect or self._transform_drag_start is None:
             return
         z = self._zoom
-        start = self._transform_drag_start
-        dpx = (screen_pos.x() - start.x()) / z
-        dpy = (screen_pos.y() - start.y()) / z
-        self._transform_drag_start = screen_pos
 
         handle = self._transform_drag_handle
         ttype = self._transform_type
 
+        # ROTATE/SKEW/QUAD управляют _transform_drag_start сами; обрабатываем
+        # ДО общего обновления start, иначе delta всегда 0.
         if ttype == TransformType.ROTATE:
             self._drag_rotate(handle, screen_pos)
             return
@@ -1362,6 +1452,11 @@ class Canvas(QWidget):
         if ttype in (TransformType.DISTORT, TransformType.PERSPECTIVE):
             self._drag_quad(handle, screen_pos)
             return
+
+        start = self._transform_drag_start
+        dpx = (screen_pos.x() - start.x()) / z
+        dpy = (screen_pos.y() - start.y()) / z
+        self._transform_drag_start = screen_pos
 
         r = self._transform_rect
         x1, y1, x2, y2 = r.left(), r.top(), r.right(), r.bottom()
@@ -1453,8 +1548,13 @@ class Canvas(QWidget):
         ox = self._pan_offset.x()
         oy = self._pan_offset.y()
         pos_doc = QPointF((screen_pos.x() - ox) / z, (screen_pos.y() - oy) / z)
-        if 0 <= handle <= 3:
+        # handle приходят как 0,2,4,6 (углы рамки) — мапим в индексы quad 0..3
+        corner_map = {0: 0, 2: 1, 4: 2, 6: 3}
+        if handle in corner_map:
+            self._transform_quad[corner_map[handle]] = pos_doc
+        elif 0 <= handle <= 3:
             self._transform_quad[handle] = pos_doc
+        self._transform_drag_start = screen_pos
         self.update()
 
     def _nudge_selection(self, dx: int, dy: int) -> None:
@@ -1600,9 +1700,22 @@ class Canvas(QWidget):
                         path.translate(-orig.x(), -orig.y())
                         path = QTransform().scale(sx, sy).map(path)
                         path.translate(r.x(), r.y())
-                        self.selection_path = path
-                self.selection = QRect(QPoint(min(r.left(), r.right()), min(r.top(), r.bottom())),
-                                   QPoint(max(r.left(), r.right()), max(r.top(), r.bottom())))
+                        # Применить поворот (для ROTATE и SCALE с ненулевым углом)
+                        if abs(self._transform_rotation) > 0.001:
+                            cx = r.x() + r.width() / 2.0
+                            cy = r.y() + r.height() / 2.0
+                            rot = QTransform().translate(cx, cy).rotate(self._transform_rotation).translate(-cx, -cy)
+                            path = rot.map(path)
+                            self.selection_path = path
+                            # Bounding rect повёрнутого path
+                            self.selection = QRect(path.boundingRect().toRect())
+                        else:
+                            self.selection_path = path
+                            self.selection = QRect(QPoint(min(r.left(), r.right()), min(r.top(), r.bottom())),
+                                               QPoint(max(r.left(), r.right()), max(r.top(), r.bottom())))
+                else:
+                    self.selection = QRect(QPoint(min(r.left(), r.right()), min(r.top(), r.bottom())),
+                                       QPoint(max(r.left(), r.right()), max(r.top(), r.bottom())))
             # Гарантия: если оба невалидны — восстанавливаем оригинал
             if (self.selection is None or self.selection.isNull()) and \
                (self.selection_path is None or self.selection_path.isEmpty()):
@@ -1618,6 +1731,27 @@ class Canvas(QWidget):
             # Восстанавливаем оригинальную маску (для magic wand и т.п.)
             self._selection_mask = self._transform_saved_mask
         self._cancel_transform()
+
+    def _switch_transform_type(self, ttype: str) -> None:
+        """Сменить тип трансформации без выхода из режима."""
+        if not self._transform_mode:
+            return
+        self._transform_type = ttype
+        self._transform_skew_x = 0.0
+        self._transform_skew_y = 0.0
+        self._transform_rotation = 0.0
+        # Для DISTORT/PERSPECTIVE — инициализировать quad из текущего rect
+        if ttype in (TransformType.DISTORT, TransformType.PERSPECTIVE):
+            r = self._transform_rect
+            if r:
+                self._transform_quad = [QPointF(r.topLeft()), QPointF(r.topRight()),
+                                         QPointF(r.bottomRight()), QPointF(r.bottomLeft())]
+                self._transform_orig_quad = [QPointF(p) for p in self._transform_quad]
+        else:
+            self._transform_quad = None
+            self._transform_orig_quad = None
+        self.update()
+        ui_event("canvas.transform_type_switch", ttype=ttype)
 
     def _cancel_transform(self) -> None:
         """Сбросить состояние трансформации."""
@@ -1660,6 +1794,26 @@ class Canvas(QWidget):
             arr[y0:y1, x0:x1] = [0, 0, 0, 0]
         layer.image = PILImage.fromarray(arr, "RGBA")
 
+    def select_all(self) -> None:
+        """Выделить всё изображение (всю область документа)."""
+        if not self.document:
+            return
+        w, h = self.document.width, self.document.height
+        self.selection = QRect(0, 0, w, h)
+        self.selection_path = None
+        self._selection_mask = None
+        self._selecting = False
+        self._sel_start = None
+        self._sel_end = None
+        self._sel_moved = False
+        self._sel_press_screen = None
+        self._lasso_points = []
+        self._poly_points = []
+        if self._active_tool is not None:
+            self._active_tool.activate()
+        self.update()
+        ui_event("canvas.select_all")
+
     def clear_selection(self) -> None:
         self.selection = None
         self.selection_path = None
@@ -1692,7 +1846,19 @@ class Canvas(QWidget):
             p.setBrush(QColor(255, 255, 255))
             p.drawPath(self.selection_path)
             p.end()
-            mask = PILImage.frombytes("L", (w, h), bytes(qi.constBits()))
+            # QImage с Format_Grayscale8 выравнивает каждую строку по 4 байта:
+            # bytesPerLine может быть > width. PIL это не знает и читает
+            # плотно, сдвигая каждую следующую строку маски на padding байт.
+            # Это даёт «искажённые области выделения» при очистке.
+            bpl = qi.bytesPerLine()
+            buf = qi.bits().tobytes()
+            if bpl == w:
+                mask = PILImage.frombytes("L", (w, h), buf)
+            else:
+                # Обрезаем каждую строку до width.
+                mask = PILImage.frombytes(
+                    "L", (bpl, h), buf
+                ).crop((0, 0, w, h))
         elif self.selection is not None and not self.selection.isNull():
             import numpy as np
 
@@ -1706,21 +1872,52 @@ class Canvas(QWidget):
 
     def invert_selection(self) -> None:
         """Инвертировать выделение: выделить всё, что не было выделено."""
-        mask = self._selection_mask_pil()
-        if mask is None:
+        if not self.document:
+            return
+        w, h = self.document.width, self.document.height
+        old_mask = self._selection_mask_pil()
+        if old_mask is None:
             return
         import numpy as np
 
-        arr = np.asarray(mask, dtype=np.uint8)
+        arr = np.asarray(old_mask, dtype=np.uint8)
         arr = 255 - arr
-        mask = PILImage.fromarray(arr, "L")
-        bbox = mask.getbbox()
+        new_mask = PILImage.fromarray(arr, "L")
+        bbox = new_mask.getbbox()
         if bbox is None:
             self.clear_selection()
             return
-        self._selection_mask = mask
-        self.selection = QRect(bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1])
-        self.selection_path = None
+
+        # Прямоугольное/фигурное выделение (path) — можно представить инверсию
+        # в виде QPainterPath «весь документ минус старая фигура». Тогда
+        # _paint_selection отрисует нормальное «затемнение снаружи» по контуру,
+        # а не сплошную чёрную маску по всему документу.
+        if self._selection_mask is None and self.selection_path is not None:
+            doc_path = QPainterPath()
+            doc_path.addRect(QRectF(0, 0, w, h))
+            new_path = doc_path.subtracted(self.selection_path)
+            self.selection_path = new_path
+            self._selection_mask = None
+            self.selection = QRect(bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1])
+        elif self._selection_mask is None and self.selection is not None and not self.selection.isNull():
+            # Прямоугольник: выделяем «всё, кроме прямоугольника»
+            doc_path = QPainterPath()
+            doc_path.addRect(QRectF(0, 0, w, h))
+            hole = QPainterPath()
+            hole.addRect(QRectF(self.selection))
+            self.selection_path = doc_path.subtracted(hole)
+            self._selection_mask = None
+            self.selection = QRect(bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1])
+        else:
+            # Сложная маска (magic wand и т.п.) — оставляем PIL-маску для отрисовки.
+            self._selection_mask = new_mask
+            self.selection = QRect(bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1])
+            self.selection_path = None
+        # Сбросить состояние активного инструмента выделения, чтобы
+        # старые _sel_start/_sel_end не реагировали на последующее
+        # движение мыши (иначе выделение «сдвигается» за курсором).
+        if self._active_tool is not None:
+            self._active_tool.activate()
         self.update()
 
     # --- Copy / Cut / Paste / Clear selection content ---
@@ -1793,9 +1990,13 @@ class Canvas(QWidget):
         # Позиция маски на изображении слоя
         ix = mx0 - lx
         iy = my0 - ly
-        # Обнуляем RGBA по маске
-        mask_3d = m_arr > 0  # shape (h, w)
-        arr[iy:iy + h, ix:ix + w][mask_3d] = [0, 0, 0, 0]
+        # Обнуляем RGBA по маске. boolean-индексирование на view-срезе
+        # (arr[iy:iy+h, ix:ix+w][mask, :] = ...) не пропагирует запись в arr —
+        # numpy создаёт копию при advanced indexing. Применяем маску
+        # непосредственно к arr, расширив её до полного размера.
+        mask_full = np.zeros((arr.shape[0], arr.shape[1]), dtype=bool)
+        mask_full[iy:iy + h, ix:ix + w] = m_arr > 0
+        arr[mask_full, :] = [0, 0, 0, 0]
         layer.image = PILImage.fromarray(arr, "RGBA")
         self.refresh()
 
@@ -1922,30 +2123,6 @@ class Canvas(QWidget):
             evt = Mock()
             evt.position.return_value.toPoint.return_value = pos
             tool.mousePressEvent(evt)
-
-    def zoom_in(self) -> None:
-        """Рисование контура пером на активном слое (полилиния)."""
-        if len(self._pen_points) < 2:
-            self._pen_points = []
-            return
-        if not self.document:
-            self._pen_points = []
-            return
-        layer = self.document.layers[self.document.active]
-        img = layer.image.convert("RGBA")
-        qimg = QImage(img.tobytes("raw", "RGBA"), img.width, img.height, QImage.Format_RGBA8888).copy()
-        painter = QPainter(qimg)
-        pen = QPen(self.brush_color, self.brush_size, Qt.SolidLine, Qt.RoundCap)
-        painter.setPen(pen)
-        prev = QPoint(self._pen_points[0].x() - layer.x, self._pen_points[0].y() - layer.y)
-        for p in self._pen_points[1:]:
-            cur = QPoint(p.x() - layer.x, p.y() - layer.y)
-            painter.drawLine(prev, cur)
-            prev = cur
-        painter.end()
-        layer.image = PILImage.frombytes("RGBA", (qimg.width(), qimg.height()), bytes(qimg.constBits()))
-        self._pen_points = []
-        self.refresh()
 
     def _finish_shape(self) -> None:
         """Устарел — вынесено в ShapeTool. Прокси для обратной совместимости."""
@@ -2095,6 +2272,11 @@ class Canvas(QWidget):
                     self._commit_history()
                 event.accept()
                 return
+        # Делегирование зарегистрированному инструменту (например, перо: Enter завершает контур)
+        if self._active_tool is not None and self.tool in self._tools:
+            self._active_tool.keyPressEvent(event)
+            if event.isAccepted():
+                return
         super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event) -> None:  # noqa: N802
@@ -2117,6 +2299,7 @@ class Canvas(QWidget):
             self._exit_transform_mode(apply=True)
             self._skip_next_tool_action = True
         self._show_context_menu(event.globalPos())
+        self.update()
 
     def _show_context_menu(self, pos) -> None:
         """Показать контекстное меню в точке pos (глобальные координаты)."""
@@ -2134,6 +2317,7 @@ class Canvas(QWidget):
         menu.addAction("Копировать", self.copy_selection).setEnabled(has_sel)
         menu.addAction("Вставить", self.paste_selection)
         menu.addSeparator()
+        menu.addAction("Выделить всё", self.select_all)
         menu.addAction("Очистить", lambda: self._do_clear()).setEnabled(has_sel)
         menu.addAction("Инвертировать выделение", self.invert_selection).setEnabled(has_sel)
         menu.addSeparator()

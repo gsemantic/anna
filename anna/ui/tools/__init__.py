@@ -20,4 +20,7 @@ from .select import (
     SelectRectTool,
 )
 
-__all__ = ["Tool", "BrushTool", "CropTool", "HandTool", "PickerTool"]
+from .zoom import ZoomTool
+from .text import TextTool
+
+__all__ = ["Tool", "BrushTool", "CropTool", "HandTool", "PickerTool", "ZoomTool", "TextTool"]

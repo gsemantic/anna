@@ -169,6 +169,8 @@ class ToolButton(QPushButton):
         self.setCheckable(True)
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedSize(BTN, BTN)
+        # Подсказки должны работать и при неактивном окне панели.
+        self.setAttribute(Qt.WA_AlwaysShowToolTips, True)
         # Всплывающая текстовая подсказка (tooltip)
         full_tip = f"{tip}  [{shortcut}]" if shortcut else tip
         self.setToolTip(full_tip)
@@ -285,6 +287,9 @@ class ToolsPanel(QMainWindow):
         # WA_ShowWithoutActivating действует и на show(), и на raise_();
         # кнопки панели при этом остаются кликабельными.
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        # Панель не активируется при show()/raise_(), но подсказки (tooltip)
+        # должны появляться при наведении курсора и без клика по окну.
+        self.setAttribute(Qt.WA_AlwaysShowToolTips, True)
 
         self._canvas = canvas  # текущий привязанный Canvas
         self._old_canvas = None

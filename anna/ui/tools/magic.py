@@ -112,6 +112,7 @@ class PaintBucketTool(Tool):
         if not canvas.document:
             return
         pos = canvas._to_image_pos(event.position().toPoint())
+        canvas._begin_history("Заливка")
         layer = canvas.document.layers[canvas.document.active]
         img = layer.image.convert("RGBA")
         lx, ly = pos.x() - layer.x, pos.y() - layer.y
@@ -122,6 +123,25 @@ class PaintBucketTool(Tool):
         mask = flood_mask(img, lx, ly, cr, cg, cb, ca, tol)
         if mask is None:
             return
+        # Уважаем выделение: заливка не выходит за его границы.
+        has_selection = (
+            canvas._selection_mask is not None
+            or canvas.selection_path is not None
+            or (canvas.selection is not None and not canvas.selection.isNull())
+        )
+        if has_selection:
+            sel_mask = canvas._selection_mask_pil()
+            if sel_mask is not None and sel_mask.getbbox() is not None:
+                if sel_mask.size != mask.size:
+                    sel_mask = sel_mask.resize(mask.size)
+                import numpy as np
+                m = np.asarray(mask, dtype=np.uint8)
+                s = np.asarray(sel_mask, dtype=np.uint8)
+                m = np.where(s > 0, m, 0).astype(np.uint8)
+                mask = PILImage.fromarray(m, "L")
+                if mask.getbbox() is None:
+                    event.accept()
+                    return
         color = canvas.brush_color
         fill = PILImage.new(
             "RGBA", img.size, (color.red(), color.green(), color.blue(), 255)
@@ -130,4 +150,5 @@ class PaintBucketTool(Tool):
         img.paste(fill, (0, 0), mask)
         layer.image = img
         canvas.refresh()
+        canvas._commit_history()
         event.accept()

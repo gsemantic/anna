@@ -162,6 +162,7 @@ class MainWindow(QMainWindow):
         self._save_format: str | None = None
         self._save_options: dict = {}
         self._doc_windows: list[tuple] = []
+        self._removed_image_windows: set = set()
         # Приложение закрывается: дочерние панели могут быть уже удалены Qt,
         # поэтому отложенные сигналы destroyed больше не трогают панели.
         self._closing = False
@@ -455,6 +456,7 @@ class MainWindow(QMainWindow):
         edit_menu.addAction("Копировать", self._selection_copy, "Ctrl+C")
         edit_menu.addAction("Вставить", self._selection_paste, "Ctrl+V")
         edit_menu.addSeparator()
+        edit_menu.addAction("Выделить всё", self._selection_all, "Ctrl+A")
         edit_menu.addAction("Очистить выделение", self._selection_clear)
         edit_menu.addAction("Инвертировать выделение", self._selection_invert, "Ctrl+I")
         self._sync_history_actions()
@@ -636,10 +638,18 @@ class MainWindow(QMainWindow):
         """Включить «Отменить/Повторить» по состоянию истории активного документа."""
         doc = self._active_doc()
         history = doc.history if doc is not None else None
-        if getattr(self, "_undo_act", None) is not None:
-            self._undo_act.setEnabled(bool(history and history.can_undo))
-        if getattr(self, "_redo_act", None) is not None:
-            self._redo_act.setEnabled(bool(history and history.can_redo))
+        undo_act = getattr(self, "_undo_act", None)
+        redo_act = getattr(self, "_redo_act", None)
+        if undo_act is not None:
+            try:
+                undo_act.setEnabled(bool(history and history.can_undo))
+            except RuntimeError:
+                pass
+        if redo_act is not None:
+            try:
+                redo_act.setEnabled(bool(history and history.can_redo))
+            except RuntimeError:
+                pass
 
     def _undo(self) -> None:
         canvas = self._active_canvas()
@@ -706,6 +716,11 @@ class MainWindow(QMainWindow):
         canvas = self._active_canvas()
         if canvas is not None:
             canvas.invert_selection()
+
+    def _selection_all(self) -> None:
+        canvas = self._active_canvas()
+        if canvas is not None:
+            canvas.select_all()
 
     def _on_history_changed(self) -> None:
         """После отмены/повтора перерисовать холст и список слоёв."""
@@ -775,10 +790,22 @@ class MainWindow(QMainWindow):
         """
         if self._closing:
             return
+        # Защита от повторного вызова (синхронно из _on_image_window_closed
+        # и позже по сигналу destroyed): второй раз панели уже могут быть
+        # удалены Qt, что приводит к RuntimeError и обрывает обработку
+        # закрытия — из-за этого «новый документ» не появляется.
+        if getattr(self, "_removed_image_windows", None) is None:
+            self._removed_image_windows = set()
+        if win in self._removed_image_windows:
+            return
+        self._removed_image_windows.add(win)
         # Панель истории отписывается от документа закрытого окна: refresh
         # перепривязывает её к текущему активному документу.
         if getattr(self, "history", None) is not None:
-            self.history.refresh()
+            try:
+                self.history.refresh()
+            except RuntimeError:
+                pass
             self._sync_history_actions()
 
     def _save_last_image_window_geometry(self) -> None:
@@ -903,12 +930,23 @@ class MainWindow(QMainWindow):
         )
         self.settings.save()
         was_active = win is self.focus_tracker.active_window
+        # Сразу снимаем окно из трекера фокуса: иначе focus_tracker.last_window
+        # продолжает указывать на закрытое (но ещё не уничтоженное Qt-окно)
+        # и последующие операции («Открыть», «Новый документ») ошибочно
+        # привязываются к нему вместо создания нового окна.
+        self.focus_tracker.unregister_window(win)
         self._remove_image_window(win)
         # Если закрылось активное окно — переключаем панель слоёв на
         # следующее окно (или на встроенный документ).
         if was_active:
-            self.layers.refresh()
-            self.history.refresh()
+            try:
+                self.layers.refresh()
+            except RuntimeError:
+                pass
+            try:
+                self.history.refresh()
+            except RuntimeError:
+                pass
             self._sync_history_actions()
             self._emit_active_doc()
 

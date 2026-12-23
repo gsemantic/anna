@@ -73,6 +73,25 @@ class FocusTracker(QObject):
         win.destroyed.connect(lambda *_, w=win: self._remove_window(w))
         win.activated.connect(lambda w=win: self._on_image_window_activated(w))
 
+    def unregister_window(self, win: ImageWindow) -> None:
+        """Снять окно с учёта сразу (при закрытии), не дожидаясь destroyed."""
+        if win in self._image_windows:
+            self._image_windows.remove(win)
+        if win is self._active_image_window:
+            self._active_image_window = (
+                self._image_windows[-1] if self._image_windows else None
+            )
+        if win is self._last_image_window:
+            self._last_image_window = (
+                self._image_windows[-1] if self._image_windows else None
+            )
+        reason = (
+            self._active_image_window.doc.path
+            if self._active_image_window and self._active_image_window.doc
+            else None
+        )
+        ui_event("focus.image_window_unregistered", active=reason)
+
     def _remove_window(self, win: ImageWindow) -> None:
         """Убрать окно из списка при его уничтожении."""
         if win in self._image_windows:

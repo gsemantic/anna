@@ -34,6 +34,10 @@ class _BaseSelectTool(Tool):
         self._sel_press_screen = None
 
     def mousePressEvent(self, event) -> None:
+        # ПКМ — не трогаем выделение и не начинаем новый drag:
+        # это либо контекстное меню, либо другая реакция (Canvas).
+        if event.button() != Qt.LeftButton:
+            return
         canvas = self.canvas
         pos = canvas._to_image_pos(event.position().toPoint())
         self._save_previous_selection(event)
@@ -265,7 +269,6 @@ class SelectLassoTool(_BaseSelectTool):
         # boundingRect для selection
         br = path.boundingRect().toRect()
         canvas.selection = canvas._clamp_rect(br)
-        canvas._finish_lasso()
         self._points = []
         canvas.update()
 
@@ -328,7 +331,6 @@ class SelectPolyLassoTool(_BaseSelectTool):
         canvas.selection_path = path
         br = path.boundingRect().toRect()
         canvas.selection = canvas._clamp_rect(br)
-        canvas._finish_poly_lasso()
         self._points = []
         canvas.update()
 

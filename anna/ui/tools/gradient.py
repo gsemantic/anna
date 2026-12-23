@@ -6,15 +6,13 @@ import math
 
 from PySide6.QtCore import QPoint, Qt
 from PIL import Image as PILImage
+import numpy as np
 
 from .base import Tool
 
 
 class GradientTool(Tool):
-    """Линейный градиент: Alt+клик задаёт первую точку, клик — вторую.
-
-    Градиент от цвета кисти к прозрачному.
-    """
+    """Линейный градиент: клик+перетаскивание (или два клика) — от цвета кисти к прозрачному."""
 
     name = "gradient"
 
@@ -22,67 +20,113 @@ class GradientTool(Tool):
         super().__init__(canvas)
         self._p1: QPoint | None = None
         self._preview_pos: QPoint | None = None
+        self._moved: bool = False
 
     def activate(self) -> None:
         self._p1 = None
         self._preview_pos = None
+        self._moved = False
 
     def mousePressEvent(self, event) -> None:
         canvas = self.canvas
         pos = canvas._to_image_pos(event.position().toPoint())
         if event.modifiers() & Qt.AltModifier:
             self._p1 = pos
-            canvas.update()
+            self._preview_pos = None
+            self._moved = False
         else:
             if self._p1 is None:
                 self._p1 = pos
+                self._preview_pos = None
+                self._moved = False
             else:
                 canvas._begin_history("Градиент")
                 self._apply_gradient(self._p1, pos)
                 canvas._commit_history()
                 self._p1 = None
+                self._preview_pos = None
+                self._moved = False
+        canvas._gradient_p1 = self._p1
+        canvas._gradient_preview_pos = self._preview_pos
         canvas.update()
         event.accept()
 
     def mouseMoveEvent(self, event) -> None:
         if self._p1 is None:
             return
-        self._preview_pos = self.canvas._to_image_pos(event.position().toPoint())
+        pos = self.canvas._to_image_pos(event.position().toPoint())
+        self._preview_pos = pos
+        if (pos.x() - self._p1.x()) ** 2 + (pos.y() - self._p1.y()) ** 2 >= 4:
+            self._moved = True
+        self.canvas._gradient_p1 = self._p1
+        self.canvas._gradient_preview_pos = self._preview_pos
         self.canvas.update()
         event.accept()
 
+    def mouseReleaseEvent(self, event) -> None:
+        if self._p1 is None or not self._moved or self._preview_pos is None:
+            event.accept()
+            return
+        canvas = self.canvas
+        canvas._begin_history("Градиент")
+        self._apply_gradient(self._p1, self._preview_pos)
+        canvas._commit_history()
+        self._p1 = None
+        self._preview_pos = None
+        self._moved = False
+        canvas._gradient_p1 = None
+        canvas._gradient_preview_pos = None
+        canvas.update()
+        event.accept()
+
     def _apply_gradient(self, p1: QPoint, p2: QPoint) -> None:
-        """Линейный градиент от цвета кисти к прозрачному."""
+        """Линейный градиент от цвета кисти к прозрачному по всему слою."""
         canvas = self.canvas
         if not canvas.document:
             return
         layer = canvas.document.layers[canvas.document.active]
         base = layer.image.convert("RGBA")
         w, h = base.size
-        x0 = max(0, min(w - 1, p1.x() - layer.x))
-        y0 = max(0, min(h - 1, p1.y() - layer.y))
-        x1 = max(0, min(w - 1, p2.x() - layer.x))
-        y1 = max(0, min(h - 1, p2.y() - layer.y))
+        x0 = p1.x() - layer.x
+        y0 = p1.y() - layer.y
+        x1 = p2.x() - layer.x
+        y1 = p2.y() - layer.y
         dx = x1 - x0
         dy = y1 - y0
-        length = math.hypot(dx, dy)
-        if length < 1:
+        length2 = dx * dx + dy * dy
+        if length2 < 1:
             return
-        grad_w = int(length) + 1
-        grad = PILImage.new("RGBA", (grad_w, 1))
-        cr, cg, cb, ca = canvas.brush_color.red(), canvas.brush_color.green(), canvas.brush_color.blue(), 255
-        for i in range(grad_w):
-            t = i / max(1, grad_w - 1)
-            r = int(cr * (1 - t))
-            g = int(cg * (1 - t))
-            b = int(cb * (1 - t))
-            a = int(ca * (1 - t))
-            grad.putpixel((i, 0), (r, g, b, a))
-        angle = math.degrees(math.atan2(dy, dx))
-        rotated = grad.rotate(angle, expand=True, resample=PILImage.BICUBIC)
-        rw, rh = rotated.size
-        offx = x0 + dx // 2 - rw // 2
-        offy = y0 + dy // 2 - rh // 2
-        base.alpha_composite(rotated, (offx, offy))
+        ys, xs = np.mgrid[0:h, 0:w].astype(np.float64)
+        t = ((xs - x0) * dx + (ys - y0) * dy) / length2
+        t = np.clip(t, 0.0, 1.0)
+        one_minus = 1.0 - t
+        cr = canvas.brush_color.red()
+        cg = canvas.brush_color.green()
+        cb = canvas.brush_color.blue()
+        r = (cr * one_minus).astype(np.uint8)
+        g = (cg * one_minus).astype(np.uint8)
+        b = (cb * one_minus).astype(np.uint8)
+        a = (255.0 * one_minus).astype(np.uint8)
+
+        # Уважаем выделение: вне выделения градиент не рисуем.
+        sel_mask = canvas._selection_mask_pil()
+        if sel_mask is not None and sel_mask.getbbox() is not None:
+            if sel_mask.size != (canvas.document.width, canvas.document.height):
+                sel_mask = sel_mask.resize((canvas.document.width, canvas.document.height))
+            lx0 = max(0, layer.x)
+            ly0 = max(0, layer.y)
+            lx1 = min(sel_mask.width, layer.x + w)
+            ly1 = min(sel_mask.height, layer.y + h)
+            if lx1 > lx0 and ly1 > ly0:
+                cropped = sel_mask.crop((lx0, ly0, lx1, ly1))
+                if cropped.size != (w, h):
+                    cropped = cropped.resize((w, h))
+                sarr = np.asarray(cropped, dtype=np.uint8)
+                a = np.where(sarr > 0, a, 0).astype(np.uint8)
+
+        grad = np.dstack([r, g, b, a]).astype(np.uint8)
+        grad_img = PILImage.fromarray(grad, "RGBA")
+        base = base.copy()
+        base.alpha_composite(grad_img, (0, 0))
         layer.image = base
         canvas.refresh()
