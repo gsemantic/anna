@@ -1,13 +1,14 @@
-"""Модель документа: слои изображения."""
+"""Модель документа: слои изображения (растровые и векторные)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Optional, List
 
 from PIL import Image
 
 from .history import HistoryStack
+from .vector import VectorObject
 
 
 @dataclass
@@ -15,16 +16,41 @@ class Layer:
     """Слой холста."""
 
     name: str
-    image: Image.Image
+    image: Optional[Image.Image] = None
+    kind: str = "raster"  # "raster" | "vector"
+    vector_objects: List[VectorObject] = field(default_factory=list)
     visible: bool = True
     opacity: float = 1.0
     x: int = 0
     y: int = 0
 
+    def __post_init__(self):
+        if self.kind == "raster" and self.image is None:
+            # ленивый дефолт задаётся снаружи; здесь просто заглушка не создаём
+            pass
+
     def copy(self) -> "Layer":
+        from copy import deepcopy
+
+        img = self.image.copy() if self.image is not None else None
         return Layer(
-            self.name, self.image.copy(), self.visible, self.opacity, self.x, self.y
+            name=self.name,
+            kind=self.kind,
+            image=img,
+            vector_objects=[o.copy() for o in self.vector_objects],
+            visible=self.visible,
+            opacity=self.opacity,
+            x=self.x,
+            y=self.y,
         )
+
+    @property
+    def is_vector(self) -> bool:
+        return self.kind == "vector"
+
+    @property
+    def is_raster(self) -> bool:
+        return self.kind == "raster"
 
 
 @dataclass
@@ -33,7 +59,7 @@ class ImageDocument:
 
     width: int
     height: int
-    layers: list[Layer] = field(default_factory=list)
+    layers: list = field(default_factory=list)
     active: int = 0
     path: Optional[str] = None
     source_url: Optional[str] = None
@@ -44,21 +70,38 @@ class ImageDocument:
         self.layers.append(layer)
         self.active = len(self.layers) - 1
 
+    def add_vector_layer(self, name: str = "Векторный слой") -> Layer:
+        layer = Layer(name, None, "vector")
+        self.add_layer(layer)
+        return layer
+
     def flattened(self) -> Image.Image:
         """Свести слои в одно изображение RGBA."""
+        from .vector import render_vector_layer
+
         base = Image.new("RGBA", (self.width, self.height), (0, 0, 0, 0))
         for layer in self.layers:
             if not layer.visible:
                 continue
-            img = layer.image.convert("RGBA")
-            if layer.opacity < 1.0:
-                alpha = img.getchannel("A").point(lambda a: int(a * layer.opacity))
-                img = img.copy()
-                img.putalpha(alpha)
-            # Размещаем слой на холсте с учётом его позиции (x, y)
-            layer_canvas = Image.new("RGBA", base.size, (0, 0, 0, 0))
-            layer_canvas.paste(img, (layer.x, layer.y))
-            base.alpha_composite(layer_canvas)
+            if layer.kind == "vector":
+                img = render_vector_layer(layer, self.width, self.height)
+            else:
+                img = layer.image
+                if img is None:
+                    continue
+                img = img.convert("RGBA")
+                if layer.opacity < 1.0:
+                    alpha = img.getchannel("A").point(lambda a: int(a * layer.opacity))
+                    img = img.copy()
+                    img.putalpha(alpha)
+            if layer.kind == "raster":
+                layer_canvas = Image.new("RGBA", base.size, (0, 0, 0, 0))
+                layer_canvas.paste(img, (layer.x, layer.y))
+                base.alpha_composite(layer_canvas)
+            else:
+                # векторный слой уже в координатах документа с учётом layer.x/y внутри рендера?
+                # render_vector_layer рисует со смещением layer.x/y, поэтому composite напрямую
+                base.alpha_composite(img)
         return base
 
     # --- операции со слоями ---
@@ -82,17 +125,25 @@ class ImageDocument:
         return clone
 
     def copy_layer_image(self, index: int) -> Optional[Image.Image]:
-        """Снимок содержимого слоя для последующей вставки."""
+        """Снимок содержимого слоя для последующей вставки (растеризованный)."""
         if not (0 <= index < len(self.layers)):
             return None
-        return self.layers[index].image.copy()
+        from .vector import render_vector_layer
+
+        layer = self.layers[index]
+        if layer.kind == "vector":
+            return render_vector_layer(layer, self.width, self.height).copy()
+        return layer.image.copy() if layer.image is not None else None
 
     def paste_into_layer(self, index: int, image: Image.Image) -> bool:
         """Наложить изображение на указанный слой (вставка поверх)."""
         if not (0 <= index < len(self.layers)) or image is None:
             return False
         layer = self.layers[index]
-        base = layer.image.convert("RGBA")
+        if layer.kind == "vector":
+            # векторный слой не принимает растр напрямую — создаём raster
+            return False
+        base = layer.image.convert("RGBA") if layer.image is not None else Image.new("RGBA", (self.width, self.height), (0, 0, 0, 0))
         src = image.convert("RGBA")
         if src.size != base.size:
             src = src.resize(base.size)
@@ -101,20 +152,25 @@ class ImageDocument:
         return True
 
     def merge_layers(self, indices: list[int], name: str = "Объединённый") -> Optional[Layer]:
-        """Свести указанные слои в один на месте самого нижнего из них."""
+        """Свести указанные слои в один (растровый) на месте самого нижнего."""
         idx = sorted({i for i in indices if 0 <= i < len(self.layers)})
         if len(idx) < 2:
             return None
         base = Image.new("RGBA", (self.width, self.height), (0, 0, 0, 0))
         for i in idx:
             layer = self.layers[i]
-            img = layer.image.convert("RGBA")
+            if layer.kind == "vector":
+                from .vector import render_vector_layer
+
+                img = render_vector_layer(layer, self.width, self.height)
+            else:
+                img = layer.image.convert("RGBA") if layer.image is not None else Image.new("RGBA", (self.width, self.height), (0, 0, 0, 0))
             if layer.opacity < 1.0:
                 alpha = img.getchannel("A").point(lambda a: int(a * layer.opacity))
                 img = img.copy()
                 img.putalpha(alpha)
             base.alpha_composite(img)
-        merged = Layer(name, base, True, 1.0)
+        merged = Layer(name, base, "raster", [], True, 1.0)
         first = idx[0]
         for i in reversed(idx):
             self.layers.pop(i)
@@ -147,29 +203,238 @@ class ImageDocument:
         w = max(1, min(w, self.width - x))
         h = max(1, min(h, self.height - y))
         for layer in self.layers:
-            # Сдвигаем изображение слоя: вырезаем область пересечения с rect
-            lx = layer.x
-            ly = layer.y
-            # Координаты rect в системе слоя
-            crop_x = x - lx
-            crop_y = y - ly
-            crop_w = w
-            crop_h = h
-            # Если слой вообще не попадает в rect — удаляем его содержимое
-            if crop_x >= layer.image.width or crop_y >= layer.image.height or crop_x + crop_w <= 0 or crop_y + crop_h <= 0:
-                layer.image = Image.new("RGBA", (1, 1), (0, 0, 0, 0))
+            if layer.kind == "vector":
+                for obj in layer.vector_objects:
+                    obj.transform.translate(-x, -y)
+                layer.x = 0
+                layer.y = 0
             else:
-                # Обрезаем пересечение
-                i_left = max(0, crop_x)
-                i_top = max(0, crop_y)
-                i_right = min(layer.image.width, crop_x + crop_w)
-                i_bottom = min(layer.image.height, crop_y + crop_h)
-                cropped = layer.image.crop((i_left, i_top, i_right, i_bottom))
-                # Новое изображение слоя размером w x h
-                new_img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-                new_img.paste(cropped, (max(0, -crop_x), max(0, -crop_y)))
-                layer.image = new_img
-            layer.x = 0
-            layer.y = 0
+                lx = layer.x
+                ly = layer.y
+                crop_x = x - lx
+                crop_y = y - ly
+                crop_w = w
+                crop_h = h
+                if crop_x >= layer.image.width or crop_y >= layer.image.height or crop_x + crop_w <= 0 or crop_y + crop_h <= 0:
+                    layer.image = Image.new("RGBA", (1, 1), (0, 0, 0, 0))
+                else:
+                    i_left = max(0, crop_x)
+                    i_top = max(0, crop_y)
+                    i_right = min(layer.image.width, crop_x + crop_w)
+                    i_bottom = min(layer.image.height, crop_y + crop_h)
+                    cropped = layer.image.crop((i_left, i_top, i_right, i_bottom))
+                    new_img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+                    new_img.paste(cropped, (max(0, -crop_x), max(0, -crop_y)))
+                    layer.image = new_img
+                layer.x = 0
+                layer.y = 0
         self.width = w
         self.height = h
+
+    def vector_to_raster(self, layer_index: int = None, object_ids: list = None,
+                         keep_vector: bool = False, target_index: int = None) -> Optional[Layer]:
+        """Растеризовать векторные объекты слоя в растр."""
+        from .vector import render_vector_layer
+
+        if layer_index is None:
+            layer_index = self.active
+        if not (0 <= layer_index < len(self.layers)):
+            return None
+        layer = self.layers[layer_index]
+        if layer.kind != "vector":
+            return None
+        objs = layer.vector_objects
+        if object_ids is not None:
+            objs = [o for o in objs if o.id in set(object_ids)]
+        if not objs:
+            return None
+        # рендерим подмножество: временный слой
+        tmp = Layer(f"{layer.name} растр", None, "vector", [o.copy() for o in objs],
+                    layer.visible, layer.opacity, layer.x, layer.y)
+        img = render_vector_layer(tmp, self.width, self.height)
+        # target
+        if target_index is None:
+            # новый raster слой
+            new_layer = Layer(f"{layer.name} растр", img)
+            self.add_layer(new_layer)
+            target = new_layer
+        else:
+            if not (0 <= target_index < len(self.layers)):
+                return None
+            t = self.layers[target_index]
+            if t.kind != "raster":
+                return None
+            base = t.image.convert("RGBA") if t.image is not None else Image.new("RGBA", (self.width, self.height), (0, 0, 0, 0))
+            base.alpha_composite(img)
+            t.image = base
+            target = t
+        if not keep_vector:
+            if object_ids is None:
+                layer.vector_objects = []
+            else:
+                layer.vector_objects = [o for o in layer.vector_objects if o.id not in set(object_ids)]
+        return target
+
+    def vector_to_selection(self, layer_index: int = None, object_ids: list = None,
+                            remove_source: bool = False):
+        """Построить выделение (path) из векторных объектов.
+
+        Если remove_source=True — удалить сконвертированные объекты из
+        исходного векторного слоя (а слой целиком, если он опустел),
+        и переключить активный слой на ближайший растровый (создав
+        пустой растровый слой, если других нет). Это позволяет
+        последующей очистке выделения (Del) работать по пикселям.
+        """
+        if layer_index is None:
+            layer_index = self.active
+        if not (0 <= layer_index < len(self.layers)):
+            return None
+        layer = self.layers[layer_index]
+        if layer.kind != "vector":
+            return None
+        objs = layer.vector_objects
+        if object_ids is not None:
+            objs = [o for o in objs if o.id in set(object_ids)]
+        if not objs:
+            return None
+        from PySide6.QtGui import QPainterPath
+
+        path = QPainterPath()
+        for o in objs:
+            p = o.to_path()
+            # смещение слоя
+            p.translate(layer.x, layer.y)
+            path = path.united(p)
+
+        if not remove_source:
+            return path
+
+        # Удаляем сконвертированные объекты.
+        if object_ids is None:
+            layer.vector_objects = []
+        else:
+            ids = set(object_ids)
+            layer.vector_objects = [o for o in layer.vector_objects if o.id not in ids]
+
+        # Ищем ближайший растровый слой.
+        candidate = None
+        for i in range(layer_index - 1, -1, -1):
+            if self.layers[i].kind == "raster":
+                candidate = i
+                break
+        if candidate is None:
+            for i in range(layer_index + 1, len(self.layers)):
+                if self.layers[i].kind == "raster":
+                    candidate = i
+                    break
+
+        removed = False
+        if not layer.vector_objects:
+            self.layers.pop(layer_index)
+            removed = True
+            if candidate is not None and candidate > layer_index:
+                candidate -= 1
+
+        if candidate is None:
+            from PIL import Image as _PILImage
+            new_layer = Layer("Фон", _PILImage.new("RGBA", (self.width, self.height), (0, 0, 0, 0)))
+            self.layers.insert(0, new_layer)
+            candidate = 0
+
+        self.active = candidate
+        return path
+
+    def selection_to_vector(self, selection, selection_path, selection_mask, target_layer_index=None) -> Optional[Layer]:
+        """Создать векторный объект из текущего выделения."""
+        from PySide6.QtCore import QRect, QRectF
+        from PySide6.QtGui import QPainterPath
+        from .vector import mask_to_vector_path, VectorObject
+
+        layer = None
+        if target_layer_index is None:
+            # активный vector-слой или новый
+            if 0 <= self.active < len(self.layers) and self.layers[self.active].kind == "vector":
+                layer = self.layers[self.active]
+            else:
+                layer = self.add_vector_layer("Векторы выделения")
+        else:
+            if not (0 <= target_layer_index < len(self.layers)):
+                return None
+            layer = self.layers[target_layer_index]
+            if layer.kind != "vector":
+                return None
+
+        obj = None
+        if selection_path is not None and not selection_path.isEmpty():
+            obj = VectorObject(kind="path", path=QPainterPath(selection_path), name="Выделение")
+        elif selection is not None and not selection.isNull():
+            obj = VectorObject(kind="rect", geometry={
+                "x": float(selection.x()), "y": float(selection.y()),
+                "w": float(selection.width()), "h": float(selection.height()),
+            }, name="Выделение")
+        elif selection_mask is not None:
+            p = mask_to_vector_path(selection_mask)
+            if p is not None:
+                obj = VectorObject(kind="path", path=p, name="Выделение (маска)")
+        if obj is None:
+            return None
+        layer.vector_objects.append(obj)
+        return layer
+
+
+    def raster_to_vector(self, layer_index: int = None, threshold: int = 10,
+                         target_layer_index: int = None) -> Optional[Layer]:
+        """Трассировать непрозрачные области растрового слоя в векторные контуры."""
+        import cv2
+        import numpy as np
+        from .vector import mask_to_vector_path, VectorObject
+
+        if layer_index is None:
+            layer_index = self.active
+        if not (0 <= layer_index < len(self.layers)):
+            return None
+        layer = self.layers[layer_index]
+        if layer.kind != "raster" or layer.image is None:
+            return None
+        img = layer.image.convert("RGBA")
+        arr = np.asarray(img)
+        alpha = arr[:, :, 3]
+        binary = (alpha > threshold).astype("uint8") * 255
+        # морфологическое закрытие для сглаживания
+        kernel = np.ones((3, 3), np.uint8)
+        binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
+        contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_TC89_L1)
+        if not contours:
+            return None
+        # target vector layer
+        if target_layer_index is None:
+            if 0 <= self.active < len(self.layers) and self.layers[self.active].kind == "vector":
+                target = self.layers[self.active]
+            else:
+                target = self.add_vector_layer(f"{layer.name} вектор")
+        else:
+            if not (0 <= target_layer_index < len(self.layers)):
+                return None
+            target = self.layers[target_layer_index]
+            if target.kind != "vector":
+                return None
+        for c in contours:
+            if cv2.contourArea(c) < 4:
+                continue
+            eps = max(1.0, 0.003 * cv2.arcLength(c, True))
+            approx = cv2.approxPolyDP(c, eps, True)
+            ap = approx[:, 0, :]
+            if len(ap) < 3:
+                continue
+            from PySide6.QtGui import QPainterPath
+
+            path = QPainterPath()
+            path.moveTo(int(ap[0, 0]), int(ap[0, 1]))
+            for i in range(1, len(ap)):
+                path.lineTo(int(ap[i, 0]), int(ap[i, 1]))
+            path.closeSubpath()
+            # смещение в координаты слоя
+            path.translate(-layer.x, -layer.y)
+            obj = VectorObject(kind="path", path=path, name=f"контур {len(target.vector_objects)+1}")
+            target.vector_objects.append(obj)
+        return target

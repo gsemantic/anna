@@ -29,6 +29,7 @@ class HistoryPanel(QWidget):
         super().__init__()
         self._doc = None
         self._callback = None
+        self.canvas_provider = None
         self.setMinimumHeight(140)
 
         self.list = QListWidget()
@@ -100,6 +101,14 @@ class HistoryPanel(QWidget):
             self.status.setText("Нет документа")
         self.list.blockSignals(False)
 
+    def _canvas(self):
+        try:
+            if callable(self.canvas_provider):
+                return self.canvas_provider()
+        except Exception:
+            return None
+        return None
+
     # --- действия ---
     def _after_change(self) -> None:
         """Обновить список и попросить хост перерисовать холст."""
@@ -107,7 +116,20 @@ class HistoryPanel(QWidget):
         bus.emit("document.changed")
 
     def undo(self) -> None:
+        canvas = self._canvas()
         doc = self._doc
+        if canvas is not None:
+            if canvas.undo():
+                self.refresh()
+                if doc is not None:
+                    ui_event(
+                        "history.undo",
+                        step=doc.history.index,
+                        total=len(doc.history.entries),
+                        active_layer=doc.active,
+                        label=doc.history.entries[doc.history.index].label if doc.history.index >= 0 else "",
+                    )
+            return
         if doc is not None and doc.history.undo():
             self._after_change()
             ui_event(
@@ -119,7 +141,20 @@ class HistoryPanel(QWidget):
             )
 
     def redo(self) -> None:
+        canvas = self._canvas()
         doc = self._doc
+        if canvas is not None:
+            if canvas.redo():
+                self.refresh()
+                if doc is not None:
+                    ui_event(
+                        "history.redo",
+                        step=doc.history.index,
+                        total=len(doc.history.entries),
+                        active_layer=doc.active,
+                        label=doc.history.entries[doc.history.index].label if doc.history.index >= 0 else "",
+                    )
+            return
         if doc is not None and doc.history.redo():
             self._after_change()
             ui_event(
@@ -134,9 +169,20 @@ class HistoryPanel(QWidget):
         doc = self._doc
         if doc is None or item is None:
             return
+        canvas = self._canvas()
         target = int(item.data(Qt.UserRole))
         before = doc.history.index
+        if canvas is not None:
+            try:
+                canvas.clear_selection()
+            except Exception:
+                pass
         if doc.history.goto(target) == target:
+            if canvas is not None:
+                try:
+                    canvas.refresh()
+                except Exception:
+                    pass
             self._after_change()
             ui_event(
                 "history.goto",

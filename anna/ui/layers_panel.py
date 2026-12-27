@@ -43,11 +43,14 @@ class LayersPanel(QWidget):
         row1 = QHBoxLayout()
         add = QPushButton("+ Слой")
         add.clicked.connect(self.add_layer)
+        add_vec = QPushButton("+ Вектор")
+        add_vec.clicked.connect(self.add_vector_layer)
         dele = QPushButton("− Удалить")
         dele.clicked.connect(self.remove_layer)
         vis = QPushButton("◉ Видимость")
         vis.clicked.connect(self.toggle_visible)
         row1.addWidget(add)
+        row1.addWidget(add_vec)
         row1.addWidget(dele)
         row1.addWidget(vis)
 
@@ -174,7 +177,8 @@ class LayersPanel(QWidget):
             for i in range(len(doc.layers) - 1, -1, -1):
                 layer = doc.layers[i]
                 mark = "◉ " if layer.visible else "○ "
-                item = QListWidgetItem(f"{mark}{layer.name}")
+                kind = " (вектор)" if getattr(layer, "kind", "raster") == "vector" else ""
+                item = QListWidgetItem(f"{mark}{layer.name}{kind}")
                 item.setData(Qt.UserRole, i)
                 self.list.addItem(item)
             row = len(doc.layers) - 1 - doc.active
@@ -251,6 +255,7 @@ class LayersPanel(QWidget):
         """Правая кнопка мыши на списке слоёв — меню операций."""
         menu = QMenu(self)
         menu.addAction("+ Новый слой", self.add_layer)
+        menu.addAction("+ Новый векторный слой", self.add_vector_layer)
         menu.addAction("Дублировать слой", self.duplicate_layer)
         menu.addSeparator()
         menu.addAction("Копировать слой", self.copy_layer)
@@ -279,6 +284,16 @@ class LayersPanel(QWidget):
         self._changed()
         self._history(doc, "Новый слой", before)
         ui_event("layers.added", count=len(doc.layers))
+
+    def add_vector_layer(self) -> None:
+        doc = self._doc
+        if not doc:
+            return
+        before = self._snapshot(doc)
+        doc.add_vector_layer(f"Векторный слой {len(doc.layers) + 1}")
+        self._changed()
+        self._history(doc, "Новый векторный слой", before)
+        ui_event("layers.vector_added", count=len(doc.layers))
 
     def remove_layer(self) -> None:
         doc = self._doc

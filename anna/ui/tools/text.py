@@ -1,4 +1,7 @@
-"""Инструмент «Текст» — вставка текста на активный слой."""
+"""Инструмент «Текст» — вставка текста.
+
+На векторном слое создаёт Text VectorObject; на растровом — растрирует.
+"""
 
 from __future__ import annotations
 
@@ -10,8 +13,6 @@ from .base import Tool
 
 
 class TextTool(Tool):
-    """Вставка текста: клик открывает диалог, текст рисуется на активном слое."""
-
     name = "text"
 
     def mousePressEvent(self, event) -> None:
@@ -22,8 +23,34 @@ class TextTool(Tool):
         text, ok = QInputDialog.getText(canvas, "Текст", "Введите текст:")
         if not ok or not text:
             return
-        canvas._begin_history("Текст")
         layer = canvas.document.layers[canvas.document.active]
+        if layer.is_vector:
+            canvas._begin_history("Текст")
+            from ...images.vector import VectorObject, VectorStyle
+
+            obj = VectorObject(
+                kind="text",
+                text=text,
+                font_family="DejaVu Sans",
+                font_size=24.0,
+                style=VectorStyle(
+                    stroke_color=(canvas.brush_color.red(), canvas.brush_color.green(),
+                                 canvas.brush_color.blue(), 255),
+                    stroke_width=0.0,
+                    fill_color=(canvas.brush_color.red(), canvas.brush_color.green(),
+                                canvas.brush_color.blue(), 255),
+                ),
+                geometry={"x": float(pos.x() - layer.x), "y": float(pos.y() - layer.y)},
+                name=text[:20],
+            )
+            # position via transform
+            obj.transform.translate(pos.x() - layer.x, pos.y() - layer.y)
+            layer.vector_objects.append(obj)
+            canvas.refresh()
+            canvas._commit_history()
+            event.accept()
+            return
+        canvas._begin_history("Текст")
         base = layer.image.convert("RGBA")
         draw = ImageDraw.Draw(base)
         try:

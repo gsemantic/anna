@@ -27,9 +27,13 @@ class _BaseSelectTool(Tool):
         self._sel_press_screen: QPoint | None = None
 
     def activate(self) -> None:
+        canvas = self.canvas
         self._selecting = False
+        canvas._selecting = False
         self._sel_start = None
         self._sel_end = None
+        canvas._sel_start = None
+        canvas._sel_end = None
         self._sel_moved = False
         self._sel_press_screen = None
 
@@ -42,10 +46,13 @@ class _BaseSelectTool(Tool):
         pos = canvas._to_image_pos(event.position().toPoint())
         self._save_previous_selection(event)
         self._selecting = True
+        canvas._selecting = True
         self._sel_moved = False
         self._sel_press_screen = event.position().toPoint()
         self._sel_start = pos
         self._sel_end = pos
+        canvas._sel_start = pos
+        canvas._sel_end = pos
         canvas.selection = None
         canvas.update()
         event.accept()
@@ -60,6 +67,8 @@ class _BaseSelectTool(Tool):
                 return
             self._sel_moved = True
         self._sel_end = canvas._to_image_pos(event.position().toPoint())
+        canvas._sel_end = self._sel_end
+        canvas._sel_start = self._sel_start
         if self._sel_start is not None and (event.modifiers() & Qt.ShiftModifier):
             dx = self._sel_end.x() - self._sel_start.x()
             dy = self._sel_end.y() - self._sel_start.y()
@@ -75,7 +84,9 @@ class _BaseSelectTool(Tool):
     def mouseReleaseEvent(self, event) -> None:
         if not self._selecting:
             return
+        canvas = self.canvas
         self._selecting = False
+        canvas._selecting = False
         self._sel_press_screen = None
         event.accept()
 
@@ -234,9 +245,11 @@ class SelectLassoTool(_BaseSelectTool):
     def activate(self) -> None:
         super().activate()
         self._points = []
+        self.canvas._lasso_points = []
 
     def mousePressEvent(self, event) -> None:
         self._points = [self.canvas._to_image_pos(event.position().toPoint())]
+        self.canvas._lasso_points = list(self._points)
         self.canvas.update()
         event.accept()
 
@@ -247,6 +260,7 @@ class SelectLassoTool(_BaseSelectTool):
         last = self._points[-1]
         if (pos.x() - last.x()) ** 2 + (pos.y() - last.y()) ** 2 >= 4:
             self._points.append(pos)
+            self.canvas._lasso_points = list(self._points)
             self.canvas.update()
         event.accept()
 
@@ -270,6 +284,7 @@ class SelectLassoTool(_BaseSelectTool):
         br = path.boundingRect().toRect()
         canvas.selection = canvas._clamp_rect(br)
         self._points = []
+        canvas._lasso_points = []
         canvas.update()
 
     def keyPressEvent(self, event) -> None:
@@ -290,6 +305,7 @@ class SelectPolyLassoTool(_BaseSelectTool):
     def activate(self) -> None:
         super().activate()
         self._points = []
+        self.canvas._poly_points = []
 
     def mousePressEvent(self, event) -> None:
         pos = self.canvas._to_image_pos(event.position().toPoint())
@@ -304,12 +320,14 @@ class SelectPolyLassoTool(_BaseSelectTool):
                 event.accept()
                 return
         self._points.append(pos)
+        self.canvas._poly_points = list(self._points)
         self.canvas.update()
         event.accept()
 
     def mouseMoveEvent(self, event) -> None:
         if not self._points:
             return
+        self.canvas._poly_points = list(self._points)
         self.canvas.update()
         event.accept()
 
@@ -332,6 +350,7 @@ class SelectPolyLassoTool(_BaseSelectTool):
         br = path.boundingRect().toRect()
         canvas.selection = canvas._clamp_rect(br)
         self._points = []
+        canvas._lasso_points = []
         canvas.update()
 
     def keyPressEvent(self, event) -> None:

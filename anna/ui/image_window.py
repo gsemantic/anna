@@ -20,15 +20,15 @@ from PySide6.QtWidgets import (
 )
 
 from ..images.document import ImageDocument
-from ..images.history import push_document_change, snapshot_document
-from ..images.io import file_dialog_filter, load_image, save_image
+from pathlib import Path
+from .window_geometry import get_last_open_dir, save_last_open_dir
 from ..core.settings import get_settings
 from ..utils.logger import ui_event
 from .canvas import Canvas
 from .rulers import Ruler
 from .guides import Guide
 from .themes import Theme
-from .tools_panel import TOOLS
+from .tools_panel import TOOLS, SELECT_FORMS, SELECT_FORM_IDS, SHAPE_FORMS, SHAPE_FORM_IDS
 
 
 class ImageWindow(QMainWindow):
@@ -405,6 +405,10 @@ class ImageWindow(QMainWindow):
         file_menu.addAction("&Сохранить", self.save_file, "Ctrl+S")
         file_menu.addAction("Сохранить как...", self.save_file_as, "Ctrl+Shift+S")
         file_menu.addSeparator()
+        file_menu.addAction("Сохранить проект (.anna)...", self.save_project)
+        file_menu.addAction("Открыть проект (.anna)...", self.open_project)
+        file_menu.addAction("Экспорт SVG...", self.export_svg)
+        file_menu.addSeparator()
         file_menu.addAction("&Закрыть", self.close, "Ctrl+W")
 
         edit_menu = self.menuBar().addMenu("&Правка")
@@ -417,13 +421,44 @@ class ImageWindow(QMainWindow):
         edit_menu.addSeparator()
         edit_menu.addAction("Выделить всё", lambda: self.canvas.select_all() if self.canvas else None, "Ctrl+A")
         edit_menu.addAction("Очистить выделение", lambda: self.canvas.clear_selection() if self.canvas else None)
+        edit_menu.addSeparator()
+        edit_menu.addAction("Новый векторный слой", lambda: self.canvas.add_vector_layer() if self.canvas else None)
+        edit_menu.addAction("Растеризовать векторный слой", lambda: self.canvas.vector_to_raster() if self.canvas else None)
+        edit_menu.addAction("Растр → вектор (трассировка)", lambda: self.canvas.raster_to_vector() if self.canvas else None)
+        edit_menu.addAction("Вектор → выделение", lambda: self.canvas.vector_to_selection() if self.canvas else None)
+        edit_menu.addAction("Выделение → вектор", lambda: self.canvas.selection_to_vector() if self.canvas else None)
 
         view_menu = self.menuBar().addMenu("&Вид")
         self._view_menu = view_menu  # удержание для тестов / внешнего доступа
         # Активный инструмент — подменю
         self._tool_actions: dict[str, QAction] = {}
         tool_submenu = view_menu.addMenu("Активный инструмент")
+        # Выделение — подменю с формами
+        select_forms = [f[0] for f in SELECT_FORMS]
+        select_sub = tool_submenu.addMenu("Выделение")
+        for form_id, glyph, ftitle, fshortcut in SELECT_FORMS:
+            act = QAction(f"{glyph} {ftitle}", self, checkable=True)
+            if fshortcut:
+                act.setShortcut(QKeySequence(fshortcut))
+            act.setChecked(form_id == self.canvas.tool)
+            act.toggled.connect(lambda checked, fid=form_id: checked and self.canvas.set_tool(fid))
+            select_sub.addAction(act)
+            self._tool_actions[form_id] = act
+        shape_forms = [f[0] for f in SHAPE_FORMS]
+        shape_sub = tool_submenu.addMenu("Фигуры")
+        for form_id, glyph, ftitle, fshortcut in SHAPE_FORMS:
+            act = QAction(f"{glyph} {ftitle}", self, checkable=True)
+            if fshortcut:
+                act.setShortcut(QKeySequence(fshortcut))
+            act.setChecked(form_id == self.canvas.tool)
+            act.toggled.connect(lambda checked, fid=form_id: checked and self.canvas.set_tool(fid))
+            shape_sub.addAction(act)
+            self._tool_actions[form_id] = act
         for key, _, title, shortcut in TOOLS:
+            if key == "select" or key in select_forms:
+                continue
+            if key == "shape" or key in shape_forms:
+                continue
             act = QAction(title, self, checkable=True)
             if shortcut:
                 act.setShortcut(QKeySequence(shortcut))
@@ -538,14 +573,64 @@ class ImageWindow(QMainWindow):
                 self.setWindowTitle(f"Anna — {path.rsplit('/', 1)[-1]}")
                 ui_event("image_window.saved_as", path=path)
 
+    def save_project(self) -> None:
+        from PySide6.QtWidgets import QFileDialog
+        from ..images.project import save_project as _sp
+        path, _ = QFileDialog.getSaveFileName(self, "Сохранить проект", "", "Anna Project (*.anna)")
+        if not path:
+            return
+        if not path.lower().endswith(".anna"):
+            path += ".anna"
+        try:
+            _sp(self.doc, path)
+            self.statusBar().showMessage(f"Проект сохранён: {path}", 3000)
+        except Exception as exc:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.critical(self, "Ошибка", str(exc))
+
+    def open_project(self) -> None:
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+        from ..images.project import load_project as _lp
+        path, _ = QFileDialog.getOpenFileName(self, "Открыть проект", get_last_open_dir(get_settings()), "Anna Project (*.anna)")
+        if not path:
+            return
+        save_last_open_dir(get_settings(), str(Path(path).parent))
+        try:
+            doc = _lp(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Ошибка", str(exc))
+            return
+        self.doc = doc
+        self.canvas.document = doc
+        self.canvas._fit_to_view()
+        self.layers.refresh()
+        self.statusBar().showMessage(f"Проект открыт: {path}", 3000)
+
+    def export_svg(self) -> None:
+        from PySide6.QtWidgets import QFileDialog
+        from ..images.svg import export_svg as _es
+        path, _ = QFileDialog.getSaveFileName(self, "Экспорт SVG", "", "SVG (*.svg)")
+        if not path:
+            return
+        if not path.lower().endswith(".svg"):
+            path += ".svg"
+        try:
+            _es(self.doc, path)
+            self.statusBar().showMessage(f"SVG экспортирован: {path}", 3000)
+        except Exception as exc:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.critical(self, "Ошибка", str(exc))
+
+
     def open_file(self) -> None:
         """Открыть файл: при уже открытом документе — новым слоем."""
-        dlg = QFileDialog(self, "Открыть", "", file_dialog_filter())
+        dlg = QFileDialog(self, "Открыть", get_last_open_dir(get_settings()), file_dialog_filter())
         if dlg.exec() != QFileDialog.Accepted:
             return
         path = dlg.selectedFiles()[0] if dlg.selectedFiles() else ""
         if not path:
             return
+        save_last_open_dir(get_settings(), str(Path(path).parent))
         try:
             img = load_image(path)
         except Exception as exc:
@@ -749,3 +834,4 @@ class _GuidesDialog(QDialog):
 
     def _mark_origin(self) -> None:
         self._parent.set_origin(self._x.value(), self._y.value())
+

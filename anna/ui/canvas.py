@@ -146,6 +146,7 @@ class Canvas(QWidget):
         # Фигура (shape): стартовая и текущая точка
         self._shape_start: QPoint | None = None
         self._shape_end: QPoint | None = None
+        self._shape_form: str = "shape_rect"
         # Превью градиента: текущая позиция курсора
         self._gradient_preview_pos: QPoint | None = None
         # Маска для magic_wand (PIL L)
@@ -186,6 +187,11 @@ class Canvas(QWidget):
         # --- Свободная трансформация (Ctrl+T) ---
         self._transform_mode = False
         self._transform_type = TransformType.SCALE  # тип трансформации по умолчанию
+        self._transform_target = "selection"  # "selection" | "vector"
+        self._transform_vector_layer_idx = -1
+        self._transform_vector_obj_id = ""
+        self._selected_vector_layer_idx = -1
+        self._selected_vector_obj_id = ""
         self._transform_rect: QRect | None = None  # bounding rect в координатах документа
         self._transform_drag_handle = -1  # -1 = нет, 0-7 = ручка
         self._transform_drag_start: QPoint | None = None
@@ -302,6 +308,9 @@ class Canvas(QWidget):
         self._tools["gradient"] = GradientTool(self)
         self._tools["pen"] = PenTool(self)
         self._tools["shape"] = ShapeTool(self)
+        from .tools_panel import SHAPE_FORMS
+        for fid, _g, _t, _sc in SHAPE_FORMS:
+            self._tools[fid] = ShapeTool(self, fid)
         self._tools["select"] = SelectRectTool(self)
         self._tools["select_rect"] = SelectRectTool(self)
         self._tools["select_ellipse"] = SelectEllipseTool(self)
@@ -312,6 +321,10 @@ class Canvas(QWidget):
         self._tools["select_magic_wand"] = MagicWandTool(self)
         self._tools["paint_bucket"] = PaintBucketTool(self)
         self._tools["text"] = TextTool(self)
+        from .tools.vector_select import VectorSelectTool
+        self._tools["vector_select"] = VectorSelectTool(self)
+        from .tools.vector_node_edit import VectorNodeEditTool
+        self._tools["vector_node_edit"] = VectorNodeEditTool(self)
         self._tools["zoom"] = ZoomTool(self)
         self._active_tool = self._tools["hand"]
 
@@ -454,6 +467,12 @@ class Canvas(QWidget):
         # Направляющие поверх изображения и сетки
         if self.show_guides and self.document and self.guides:
             self._paint_guides(painter)
+        # Делегированная отрисовка активного инструмента (узлы, рамки выделения)
+        if self._active_tool is not None and hasattr(self._active_tool, "paintEvent"):
+            try:
+                self._active_tool.paintEvent(painter)
+            except Exception:
+                pass
         # Выделение поверх (всегда рисуем, если есть трансформация)
         if self._transform_mode or (self.selection is not None and not self.selection.isNull()):
             self._paint_selection(painter)
@@ -692,6 +711,11 @@ class Canvas(QWidget):
         self._active_tool = new_tool
         if new_tool is not None:
             new_tool.activate()
+        # Вернуть фокус холсту, чтобы горячие клавиши (Delete и т.п.) работали сразу
+        try:
+            self.setFocus()
+        except Exception:
+            pass
         # Сброс временных данных предыдущего инструмента
         self._lasso_points = []
         self._poly_points = []
@@ -701,13 +725,15 @@ class Canvas(QWidget):
         self._clone_source = None
         self._shape_start = None
         self._shape_end = None
+        if isinstance(tool, str) and tool.startswith("shape_"):
+            self._shape_form = tool
         self._selecting = False
         self._sel_start = None
         self._sel_end = None
         self._sel_moved = False
         self._sel_press_screen = None
         if tool in ("brush", "eraser", "heal", "clone", "blur", "pen", "shape",
-                    "select_rect", "select_ellipse", "select_lasso",
+                    "select", "select_rect", "select_ellipse", "select_lasso",
                     "select_poly_lasso", "select_magic_wand",
                     "paint_bucket", "gradient"):
             self.setCursor(Qt.CrossCursor)
@@ -721,6 +747,8 @@ class Canvas(QWidget):
             self.setCursor(Qt.CrossCursor)
         elif tool == "text":
             self.setCursor(Qt.IBeamCursor)
+        elif tool in ("vector_select", "vector_node_edit"):
+            self.setCursor(Qt.CrossCursor)
         else:
             self.setCursor(Qt.ArrowCursor)
         self.update()
@@ -919,6 +947,22 @@ class Canvas(QWidget):
             self._skip_next_tool_action = True
             event.accept()
             return
+        # Двойной клик по векторному объекту — переход в узловое редактирование
+        # (работает независимо от активного инструмента).
+        try:
+            pos = self._to_image_pos(event.position().toPoint())
+            from .tools.vector_select import VectorSelectTool
+            vs = VectorSelectTool(self)
+            hit = vs._hit(pos)
+            if hit is not None:
+                li, o = hit
+                self._selected_vector_layer_idx = li
+                self._selected_vector_obj_id = o.id
+                self.set_tool("vector_node_edit")
+                event.accept()
+                return
+        except Exception:
+            pass
         if self._active_tool is not None and self.tool in self._tools:
             self._active_tool.mouseDoubleClickEvent(event)
             return
@@ -1405,10 +1449,23 @@ class Canvas(QWidget):
             painter.setPen(QPen(self.brush_color, 1.5, Qt.DashLine))
             s = to_screen(self._shape_start)
             e = to_screen(self._shape_end)
-            if abs(e.x() - s.x()) > 2 and abs(e.y() - s.y()) > 2:
-                painter.drawRect(QRect(s, e).normalized())
+            r = QRect(s, e).normalized()
+            form = getattr(self, "_shape_form", "shape_rect")
+            if form == "shape_ellipse":
+                painter.drawEllipse(r)
+            elif form in ("shape_triangle", "shape_star", "shape_hexagon"):
+                from PySide6.QtGui import QPainterPath
+                tool_key = form.replace("shape_", "select_")
+                path = self._make_shape_path(tool_key, QRect(self._shape_start, self._shape_end).normalized())
+                if path is not None:
+                    transform = QTransform()
+                    transform.translate(ox, oy)
+                    transform.scale(z, z)
+                    painter.drawPath(transform.map(path))
+                else:
+                    painter.drawRect(r)
             else:
-                painter.drawLine(s, e)
+                painter.drawRect(r)
             return
         # Источник штампа / heal
         if self.tool in ("clone", "heal") and self._clone_source is not None:
@@ -1679,6 +1736,29 @@ class Canvas(QWidget):
 
     # --- Свободная трансформация выделения (Ctrl+Shift+T) ---
 
+    def enter_vector_transform(self, ttype=None, layer_index=None, obj_id=None) -> None:
+        """Войти в режим трансформации выбранного векторного объекта."""
+        if not self.document:
+            return
+        if layer_index is None:
+            layer_index = self._selected_vector_layer_idx
+        if obj_id is None:
+            obj_id = self._selected_vector_obj_id
+        if not (0 <= layer_index < len(self.document.layers)):
+            return
+        layer = self.document.layers[layer_index]
+        obj = next((o for o in layer.vector_objects if o.id == obj_id), None)
+        if obj is None:
+            return
+        self.selection_path = obj.to_path()
+        self.selection_path.translate(layer.x, layer.y)
+        self.selection = self.selection_path.boundingRect().toRect()
+        self._transform_target = "vector"
+        self._transform_vector_layer_idx = layer_index
+        self._transform_vector_obj_id = obj_id
+        self._enter_transform_mode(ttype)
+        return
+
     def _enter_transform_mode(self, ttype=None) -> None:
         """Войти в режим трансформации выбранного типа."""
         if not self.document:
@@ -1729,6 +1809,8 @@ class Canvas(QWidget):
         """Выйти из режима трансформации. Если apply — применить изменения к selection."""
         if not self._transform_mode or not self.document:
             return
+        if apply and getattr(self, "_transform_target", "selection") == "vector":
+            self._begin_history("Трансформация вектора")
         if apply and self._transform_rect is not None:
             r = self._transform_rect
             ttype = self._transform_type
@@ -1792,6 +1874,31 @@ class Canvas(QWidget):
                 self.selection = QRect(self._transform_orig_rect)
             # Сброс маски — после apply маска невалидна (размер изменился)
             self._selection_mask = None
+            # Векторный объект: применяем результат трансформации к объекту
+            if getattr(self, "_transform_target", "selection") == "vector":
+                li = getattr(self, "_transform_vector_layer_idx", -1)
+                oid = getattr(self, "_transform_vector_obj_id", "")
+                if 0 <= li < len(self.document.layers):
+                    layer = self.document.layers[li]
+                    obj = next((o for o in layer.vector_objects if o.id == oid), None)
+                    if obj is not None and self.selection_path is not None and not self.selection_path.isEmpty():
+                        pp = QPainterPath(self.selection_path)
+                        pp.translate(-layer.x, -layer.y)
+                        if obj.kind == "rect":
+                            r = pp.boundingRect()
+                            obj.geometry = {"x": float(r.x()), "y": float(r.y()),
+                                            "w": float(r.width()), "h": float(r.height())}
+                            obj.path = None
+                        else:
+                            obj.kind = "path"
+                            obj.path = pp
+                            obj.transform = QTransform()
+                self._commit_history()
+                self._transform_target = "selection"
+                self._transform_vector_layer_idx = -1
+                self._transform_vector_obj_id = ""
+                self._selected_vector_layer_idx = -1
+                self._selected_vector_obj_id = ""
         elif not apply:
             # Отмена: восстанавливаем исходное выделение
             if self._transform_orig_path is not None:
@@ -1997,6 +2104,21 @@ class Canvas(QWidget):
         if not self.document:
             return
         layer = self.document.layers[self.document.active]
+        if getattr(layer, "kind", "raster") == "vector" or getattr(layer, "is_vector", False):
+            target_idx = None
+            for i in range(self.document.active - 1, -1, -1):
+                if getattr(self.document.layers[i], "kind", "raster") == "raster":
+                    target_idx = i
+                    break
+            if target_idx is None:
+                for i in range(len(self.document.layers) - 1, -1, -1):
+                    if i != self.document.active and getattr(self.document.layers[i], "kind", "raster") == "raster":
+                        target_idx = i
+                        break
+            if target_idx is not None:
+                layer = self.document.layers[target_idx]
+        if layer.image is None:
+            return
         mask = self._selection_mask_pil()
         if mask is None or mask.getbbox() is None:
             return
@@ -2038,6 +2160,29 @@ class Canvas(QWidget):
         if not self.document:
             return
         layer = self.document.layers[self.document.active]
+        # Векторный слой не имеет растрового image. Если выделение получено из
+        # фигуры («Вектор → выделение»), активным часто остаётся векторный слой
+        # фигуры, а очищать нужно пиксели растрового слоя под выделением.
+        # Поэтому для векторного активного слоя ищем ближайший растровый слой
+        # (сначала ниже активного, затем любой другой) и очищаем на нём.
+        if getattr(layer, "kind", "raster") == "vector" or getattr(layer, "is_vector", False):
+            target_idx = None
+            for i in range(self.document.active - 1, -1, -1):
+                if getattr(self.document.layers[i], "kind", "raster") == "raster":
+                    target_idx = i
+                    break
+            if target_idx is None:
+                for i in range(len(self.document.layers) - 1, -1, -1):
+                    if i != self.document.active and getattr(self.document.layers[i], "kind", "raster") == "raster":
+                        target_idx = i
+                        break
+            if target_idx is not None:
+                layer = self.document.layers[target_idx]
+            else:
+                res = self.vector_to_raster()
+                if res is None:
+                    return
+                layer = self.document.layers[self.document.active]
         mask = self._selection_mask_pil()
         if mask is None or mask.getbbox() is None:
             return
@@ -2409,3 +2554,89 @@ class Canvas(QWidget):
         if self.context_menu_builder is not None:
             self.context_menu_builder(menu)
         menu.exec(pos)
+
+    # --- Векторные слои: конвертации ---
+
+    def add_vector_layer(self, name: str = "Векторный слой"):
+        if not self.document:
+            return None
+        layer = self.document.add_vector_layer(name)
+        self.refresh()
+        return layer
+
+    def vector_to_raster(self, layer_index=None, object_ids=None, keep_vector=False, target_index=None):
+        if not self.document:
+            return None
+        res = self.document.vector_to_raster(
+            layer_index=layer_index, object_ids=object_ids,
+            keep_vector=keep_vector, target_index=target_index,
+        )
+        self.refresh()
+        return res
+
+    def rasterize_vector(self, *a, **k):
+        return self.vector_to_raster(*a, **k)
+
+    def vector_to_selection(self, layer_index=None, object_ids=None):
+        if not self.document:
+            return None
+        before = None
+        try:
+            before = snapshot_document(self.document)
+        except Exception:
+            before = None
+        path = self.document.vector_to_selection(
+            layer_index=layer_index, object_ids=object_ids, remove_source=True,
+        )
+        if path is None:
+            return None
+        self.selection_path = path
+        try:
+            self.selection = path.boundingRect().toRect()
+        except Exception:
+            self.selection = None
+        self._selection_mask = None
+        self._selecting = False
+        try:
+            self.layers.refresh()
+        except Exception:
+            pass
+        try:
+            self.setFocus()
+        except Exception:
+            pass
+        if before is not None:
+            try:
+                self._begin_history("Вектор \u2192 выделение")
+                self._history_before = before
+                self._commit_history()
+            except Exception:
+                pass
+        self.update()
+        return path
+
+    def selection_to_vector(self, target_layer_index=None):
+        if not self.document:
+            return None
+        layer = self.document.selection_to_vector(
+            self.selection, self.selection_path, self._selection_mask,
+            target_layer_index=target_layer_index,
+        )
+        if layer is not None:
+            self.refresh()
+        return layer
+
+    def vectorize_selection(self, *a, **k):
+        return self.selection_to_vector(*a, **k)
+
+
+    def raster_to_vector(self, layer_index=None, threshold=10, target_layer_index=None):
+        if not self.document:
+            return None
+        res = self.document.raster_to_vector(
+            layer_index=layer_index, threshold=threshold,
+            target_layer_index=target_layer_index,
+        )
+        if res is not None:
+            self.refresh()
+        return res

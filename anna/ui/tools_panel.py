@@ -20,7 +20,10 @@ from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QMainWindow,
+    QSizePolicy,
+    QToolButton,
     QPushButton,
     QSlider,
     QSpinBox,
@@ -33,26 +36,21 @@ from ..core.settings import get_settings
 # Полный набор инструментов в стиле Photoshop
 # (id, glyph/unicode, tooltip, shortcut)
 TOOLS = [
-    # Выделение / фигуры
-    ("select_rect", "⬛", "Прямоугольник", "M"),
-    ("select_ellipse", "⭘", "Эллипс", "Shift+M"),
-    ("select_triangle", "△", "Треугольник", None),
-    ("select_star", "★", "Звезда", None),
-    ("select_hexagon", "⬡", "Шестиугольник", None),
-    ("select_lasso", "⎋", "Лассо (L)", "L"),
-    ("select_poly_lasso", "⎌", "Полигональный лассо (Shift+L)", "Shift+L"),
-    ("select_magic_wand", "✦", "Волшебная палочка (W)", "W"),
+    # Выделение (единый инструмент с выбором формы)
+    ("select", "⬛", "Выделение", "M"),
     ("crop", "✂", "Обрезка по выделению (C)", "C"),
     # Ретушь / рисование
     ("brush", "✎", "Кисть (B)", "B"),
     ("eraser", "▱", "Ластик (E)", "E"),
     ("heal", "✚", "Исцеление / Spot Healing (J)", "J"),
     ("clone", "⬜", "Штамп / Клонирование (S)", "S"),
-    ("blur", "☁", "Размытие / Уточнение / Затемнение (R)", "R"),
+    ("blur", "👆", "Палец / Размытие (R)", "R"),
     # Вектор / текст / фигуры
     ("pen", "✒", "Перо / Контуры (P)", "P"),
     ("text", "T", "Текст (T)", "T"),
     ("shape", "▣", "Фигуры: прямоуг./линия/эллипс (U)", "U"),
+    ("vector_select", "⬚", "Выделить векторный объект (клик). Двойной клик — редактировать текст (V)", "V"),
+    ("vector_node_edit", "⏣", "Узловое редактирование контура (N)", "N"),
     # Цвет
     ("picker", "◉", "Пипетка (I)", "I"),
     ("paint_bucket", "🪣", "Заливка / Вёдро (G)", "G"),
@@ -62,12 +60,36 @@ TOOLS = [
     ("zoom", "🔍", "Лупа / Масштаб (Z)", "Z"),
 ]
 
+
+# Формы инструмента «Выделение» (единая кнопка с попапом выбора формы).
+# id формы = ключ инструмента Canvas; glyph/tooltip/shortcut — для меню и попапа.
+SELECT_FORMS = [
+    ("select_rect", "⬛", "Прямоугольник", "M"),
+    ("select_ellipse", "⭘", "Эллипс", "Shift+M"),
+    ("select_triangle", "△", "Треугольник", None),
+    ("select_star", "★", "Звезда", None),
+    ("select_hexagon", "⬡", "Шестиугольник", None),
+    ("select_lasso", "⎋", "Лассо", "L"),
+    ("select_poly_lasso", "⎌", "Полигональный лассо", "Shift+L"),
+    ("select_magic_wand", "✦", "Волшебная палочка", "W"),
+]
+SELECT_FORM_IDS = {f[0] for f in SELECT_FORMS}
+
+# Формы инструмента «Фигура» (единая кнопка с попапом выбора вида).
+SHAPE_FORMS = [
+    ("shape_rect", "▭", "Прямоугольник", "U"),
+    ("shape_ellipse", "⭘", "Эллипс", None),
+    ("shape_line", "╱", "Линия", None),
+    ("shape_triangle", "△", "Треугольник", None),
+    ("shape_star", "★", "Звезда", None),
+    ("shape_hexagon", "⬡", "Шестиугольник", None),
+]
+SHAPE_FORM_IDS = {f[0] for f in SHAPE_FORMS}
+
 # Группы для меню «Инструменты панели» (вложенные подменю).
 # Инструменты из групп отображаются внутри подменю, остальные — в корне.
 # Формат: (название_подменю, [список tool_id])
 TOOL_GROUPS = [
-    ("Выделение", ["select_rect", "select_ellipse", "select_triangle",
-                    "select_star", "select_hexagon"]),
 ]
 
 BTN = 56
@@ -160,14 +182,16 @@ class _FlowWidget(QWidget):
         return QSize(w, h)
 
 
-class ToolButton(QPushButton):
+class ToolButton(QToolButton):
     """Крупная квадратная чекбокс-кнопка с пиктограммой и tooltip."""
 
     def __init__(self, glyph: str, tip: str, shortcut: str, parent=None) -> None:
-        super().__init__(glyph, parent)
+        super().__init__(parent)
         self._glyph = glyph
+        self.setText(glyph)
         self.setCheckable(True)
         self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
         self.setFixedSize(BTN, BTN)
         # Подсказки должны работать и при неактивном окне панели.
         self.setAttribute(Qt.WA_AlwaysShowToolTips, True)
@@ -188,14 +212,14 @@ class ToolButton(QPushButton):
     def apply_theme(self, accent: str, accent_text: str, surface_alt: str,
                     border: str, text: str) -> None:
         self.setStyleSheet(
-            f"QPushButton#tool_btn {{"
+            f"QToolButton#tool_btn {{"
             f"  background: {surface_alt}; color: {text};"
-            f"  border: 1px solid {border}; border-radius: 10px;}} "
-            f"QPushButton#tool_btn:hover {{"
+            f"  border: 2px solid {border}; border-radius: 10px;}} "
+            f"QToolButton#tool_btn:hover {{"
             f"  background: {accent}; color: {accent_text};}} "
-            f"QPushButton#tool_btn:checked {{"
+            f"QToolButton#tool_btn:checked {{"
             f"  background: {accent}; color: {accent_text};"
-            f"  border: 1px solid {accent};}}"
+            f"  border: 3px solid {accent}; font-weight: bold;}}"
         )
 
 
@@ -298,13 +322,22 @@ class ToolsPanel(QMainWindow):
         # По умолчанию — все; восстанавливаем из last_session.
         stored = get_settings().get("last_session.tools_active_tools")
         if isinstance(stored, list) and stored:
-            self._active_tools: set[str] = set(stored) & {t[0] for t in TOOLS}
+            _mapped = []
+            for _t in stored:
+                _mapped.append("select" if _t in SELECT_FORM_IDS else _t)
+            self._active_tools: set[str] = set(_mapped) & {t[0] for t in TOOLS}
             if not self._active_tools:
                 self._active_tools = {t[0] for t in TOOLS}
         else:
             self._active_tools: set[str] = {t[0] for t in TOOLS}
 
         self._buttons: dict[str, "ToolButton"] = {}
+        self._current_select_form = get_settings().get("last_session.select_form", "select_rect")
+        if self._current_select_form not in SELECT_FORM_IDS:
+            self._current_select_form = "select_rect"
+        self._current_shape_form = get_settings().get("last_session.shape_form", "shape_rect")
+        if self._current_shape_form not in SHAPE_FORM_IDS:
+            self._current_shape_form = "shape_rect"
         self._group = QButtonGroup(self)
         self._group.setExclusive(True)
         self._tolerance_widgets: list[QWidget] = []  # инициализация до _build_buttons
@@ -379,16 +412,27 @@ class ToolsPanel(QMainWindow):
         self.tolerance_slider.setValue(
             getattr(canvas, "magic_tolerance", 32) if canvas else 32
         )
-        self.tolerance_slider.setFixedWidth(120)
+        # Полоса должна использовать всё доступное место панели (не 120 px),
+        # чтобы регулировать чувствительность точно. Ширина не зависит от
+        # текущего размера окна инструментов: при изменении размера панели
+        # полоса растягивается вместе с ней.
+        self.tolerance_slider.setMinimumWidth(180)
+        self.tolerance_slider.setSizePolicy(
+            QSizePolicy.Expanding, QSizePolicy.Fixed
+        )
+        self.tolerance_slider.setTickPosition(QSlider.TicksBelow)
+        self.tolerance_slider.setTickInterval(10)
+        self.tolerance_slider.setSingleStep(1)
+        self.tolerance_slider.setPageStep(5)
         self.tolerance_label = QLabel(str(self.tolerance_slider.value()))
-        self.tolerance_label.setFixedWidth(24)
+        self.tolerance_label.setFixedWidth(32)
         self.tolerance_slider.valueChanged.connect(self._on_tolerance_changed)
         self._tolerance_widgets = [tol_lbl, self.tolerance_slider, self.tolerance_label]
         row_tol = QHBoxLayout()
         row_tol.addWidget(tol_lbl)
-        row_tol.addWidget(self.tolerance_slider)
+        # stretch=1: полоса забирает всё свободное место строки.
+        row_tol.addWidget(self.tolerance_slider, 1)
         row_tol.addWidget(self.tolerance_label)
-        row_tol.addStretch(1)
         lay.addLayout(row_tol)
         self._show_tolerance_if_needed()
 
@@ -471,6 +515,10 @@ class ToolsPanel(QMainWindow):
     def _select_tool(self, key: str) -> None:
         if not key:
             return
+        if key == "select":
+            key = self._current_select_form
+        if key == "shape":
+            key = self._current_shape_form
         if self._canvas is not None:
             self._canvas.set_tool(key)
         self._sync_active(key)
@@ -478,19 +526,118 @@ class ToolsPanel(QMainWindow):
     def _on_tools_combobox(self, key: str) -> None:
         if self._tools_syncing:
             return
+        if key in SELECT_FORM_IDS:
+            self._select_form(key)
+            return
+        if key in SHAPE_FORM_IDS:
+            self._select_shape_form(key)
+            return
         self._select_tool(key)
 
     def _sync_active(self, key: str) -> None:
-        btn = self._buttons.get(key)
-        if btn is not None and not btn.isChecked():
-            btn.setChecked(True)
-        if self.tools.currentText() != key:
-            self._tools_syncing = True
-            try:
-                self.tools.setCurrentText(key)
-            finally:
-                self._tools_syncing = False
+        # Сначала снимаем выделение со всех кнопок, чтобы не оставалось
+        # двух подсвеченных (эксклюзивная группа иногда не снимает при быстрых кликах).
+        for b in self._buttons.values():
+            if b.isChecked():
+                b.blockSignals(True)
+                b.setChecked(False)
+                b.blockSignals(False)
+        if key in SELECT_FORM_IDS:
+            self._current_select_form = key
+            btn = self._buttons.get("select")
+            if btn is not None:
+                glyph = next((f[1] for f in SELECT_FORMS if f[0] == key), btn.text())
+                btn.setText(glyph)
+                btn._glyph = glyph
+                btn.blockSignals(True)
+                btn.setChecked(True)
+                btn.blockSignals(False)
+            combo_key = key
+        elif key in SHAPE_FORM_IDS:
+            self._current_shape_form = key
+            btn = self._buttons.get("shape")
+            if btn is not None:
+                glyph = next((f[1] for f in SHAPE_FORMS if f[0] == key), btn.text())
+                btn.setText(glyph)
+                btn._glyph = glyph
+                btn.blockSignals(True)
+                btn.setChecked(True)
+                btn.blockSignals(False)
+            combo_key = key
+        else:
+            btn = self._buttons.get(key)
+            if btn is not None:
+                btn.blockSignals(True)
+                btn.setChecked(True)
+                btn.blockSignals(False)
+            combo_key = key
+        combo_items = [self.tools.itemText(i) for i in range(self.tools.count())]
+        if combo_key in combo_items:
+            if self.tools.currentText() != combo_key:
+                self._tools_syncing = True
+                try:
+                    self.tools.setCurrentText(combo_key)
+                finally:
+                    self._tools_syncing = False
         self._show_tolerance_if_needed()
+
+    def _select_form(self, form_id: str) -> None:
+        if form_id not in SELECT_FORM_IDS:
+            return
+        self._current_select_form = form_id
+        try:
+            get_settings().set("last_session.select_form", form_id)
+        except Exception:
+            pass
+        btn = self._buttons.get("select")
+        if btn is not None:
+            glyph = next((f[1] for f in SELECT_FORMS if f[0] == form_id), btn.text())
+            btn.setText(glyph)
+            btn._glyph = glyph
+        if self._canvas is not None:
+            self._canvas.set_tool(form_id)
+        self._sync_active(form_id)
+
+    def _select_shape_form(self, form_id: str) -> None:
+        if form_id not in SHAPE_FORM_IDS:
+            return
+        self._current_shape_form = form_id
+        try:
+            get_settings().set("last_session.shape_form", form_id)
+        except Exception:
+            pass
+        btn = self._buttons.get("shape")
+        if btn is not None:
+            glyph = next((f[1] for f in SHAPE_FORMS if f[0] == form_id), btn.text())
+            btn.setText(glyph)
+            btn._glyph = glyph
+        if self._canvas is not None:
+            self._canvas._shape_form = form_id
+            self._canvas.set_tool(form_id)
+        self._sync_active(form_id)
+
+    def _attach_select_menu(self, btn) -> None:
+        menu = QMenu(btn)
+        for form_id, glyph, title, shortcut in SELECT_FORMS:
+            act = menu.addAction(str(glyph) + " " + str(title))
+            if shortcut:
+                from PySide6.QtGui import QKeySequence
+                act.setShortcut(QKeySequence(shortcut))
+            act.triggered.connect(lambda _=False, fid=form_id: self._select_form(fid))
+        btn._popup_menu = menu
+        btn.setMenu(menu)
+        btn.setPopupMode(QToolButton.MenuButtonPopup)
+
+    def _attach_shape_menu(self, btn) -> None:
+        menu = QMenu(btn)
+        for form_id, glyph, title, shortcut in SHAPE_FORMS:
+            act = menu.addAction(str(glyph) + " " + str(title))
+            if shortcut:
+                from PySide6.QtGui import QKeySequence
+                act.setShortcut(QKeySequence(shortcut))
+            act.triggered.connect(lambda _=False, fid=form_id: self._select_shape_form(fid))
+        btn.setMenu(menu)
+        btn.setPopupMode(QToolButton.MenuButtonPopup)
 
     def _set_brush_size(self, v: int) -> None:
         if self._canvas is not None:
@@ -572,11 +719,24 @@ class ToolsPanel(QMainWindow):
         for key, glyph, tip, shortcut in TOOLS:
             if key not in self._active_tools:
                 continue
-            btn = ToolButton(glyph, tip, shortcut, self.flow)
+            if key == "select":
+                cur = self._current_select_form
+                cur_glyph = next((f[1] for f in SELECT_FORMS if f[0] == cur), glyph)
+                btn = ToolButton(cur_glyph, tip, shortcut, self.flow)
+            elif key == "shape":
+                cur = self._current_shape_form
+                cur_glyph = next((f[1] for f in SHAPE_FORMS if f[0] == cur), glyph)
+                btn = ToolButton(cur_glyph, tip, shortcut, self.flow)
+            else:
+                btn = ToolButton(glyph, tip, shortcut, self.flow)
             btn.clicked.connect(lambda _=False, k=key: self._select_tool(k))
             self._group.addButton(btn)
             self._buttons[key] = btn
             self.flow.addWidget(btn)
+            if key == "select":
+                self._attach_select_menu(btn)
+            if key == "shape":
+                self._attach_shape_menu(btn)
 
         # Синхронизируем активный инструмент
         if self._canvas is not None:
@@ -598,9 +758,12 @@ class ToolsPanel(QMainWindow):
         self.tools.blockSignals(True)
         self.tools.clear()
         # Добавляем только активные инструменты
-        self.tools.addItems(
-            [tool_id for tool_id, _, _, _ in TOOLS if tool_id in self._active_tools]
-        )
+        items = [tool_id for tool_id, _, _, _ in TOOLS if tool_id in self._active_tools]
+        if "select" in self._active_tools:
+            items = items + [f[0] for f in SELECT_FORMS]
+        if "shape" in self._active_tools:
+            items = items + [f[0] for f in SHAPE_FORMS]
+        self.tools.addItems(items)
         # Восстанавливаем текущий, если он ещё в списке
         if current in self._active_tools:
             self.tools.setCurrentText(current)

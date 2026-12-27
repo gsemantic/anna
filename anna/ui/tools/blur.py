@@ -1,15 +1,21 @@
-"""Инструмент «Размытие» — размывает область на активном слое."""
+"""Инструмент «Палец» (smudge/blur) — размывает область на активном слое.
+
+Наследует степень жёсткости от кисти (canvas.brush_blur): при 0 — жёсткая
+граница размытия, при >0 — края размытой области плавно переходят в
+исходное изображение (как мягкая кисть).
+"""
 
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint
-from PIL import ImageFilter
+
+from PIL import Image, ImageFilter
 
 from .base import Tool
 
 
 class BlurTool(Tool):
-    """Размытие (blur) — размывает движение по активному слою."""
+    """Палец (blur) — размывает движение по активному слою."""
 
     name = "blur"
 
@@ -23,7 +29,7 @@ class BlurTool(Tool):
     def mousePressEvent(self, event) -> None:
         canvas = self.canvas
         pos = canvas._to_image_pos(event.position().toPoint())
-        canvas._begin_history("Размытие", merge_key="blur")
+        canvas._begin_history("Палец", merge_key="blur")
         canvas._drawing = True
         self._last = pos
         self._blur_paint(pos, pos)
@@ -49,8 +55,32 @@ class BlurTool(Tool):
         canvas._commit_history()
         event.accept()
 
+    def _softness_mask(self, size, blur: int):
+        """Радиальная маска: круглая форма + жёсткость края (как у кисти)."""
+        w, h = size
+        cx = (w - 1) / 2.0
+        cy = (h - 1) / 2.0
+        rx = max(1.0, w / 2.0)
+        ry = max(1.0, h / 2.0)
+        core = max(0.0, min(1.0, (100 - int(blur)) / 100.0))
+        mask = Image.new("L", (w, h), 0)
+        for y in range(h):
+            for x in range(w):
+                dx = (x - cx) / rx
+                dy = (y - cy) / ry
+                d = (dx * dx + dy * dy) ** 0.5
+                if d > 1.0:
+                    a = 0
+                elif d <= core:
+                    a = 255
+                else:
+                    t = (d - core) / max(1e-6, 1.0 - core)
+                    a = int(255 * (1.0 - min(1.0, max(0.0, t))))
+                mask.putpixel((x, y), a)
+        return mask
+
     def _blur_paint(self, p0: QPoint, p1: QPoint) -> None:
-        """Размытие области на активном слое."""
+        """Размытие области на активном слое с учётом жёсткости."""
         canvas = self.canvas
         if not canvas.document:
             return
@@ -62,9 +92,13 @@ class BlurTool(Tool):
         ly1 = min(img.height, p1.y() - layer.y + canvas.brush_size)
         if lx1 <= lx0 or ly1 <= ly0:
             return
-        region = img.crop((lx0, ly0, lx1, ly1)).filter(
+        box = (lx0, ly0, lx1, ly1)
+        region_orig = img.crop(box)
+        region_blur = region_orig.filter(
             ImageFilter.GaussianBlur(radius=max(1, canvas.brush_size // 4))
         )
-        img.paste(region, (lx0, ly0), region)
+        mask = self._softness_mask(region_orig.size, canvas.brush_blur)
+        blended = Image.composite(region_blur, region_orig, mask)
+        img.paste(blended, (lx0, ly0))
         layer.image = img
         canvas.refresh(smooth=not canvas._drawing)

@@ -30,9 +30,11 @@ from ..core.settings import get_settings
 from .focus_tracker import FocusTracker
 from .window_geometry import (
     apply_last_image_window_geometry,
+    get_last_open_dir,
     restore_main_window,
     restore_tools_window,
     save_last_image_window_geometry,
+    save_last_open_dir,
     save_main_window,
     save_tools_window,
 )
@@ -183,6 +185,7 @@ class MainWindow(QMainWindow):
         self.tools.show()
         self.layers = LayersPanel()
         self.history = HistoryPanel()
+        self.history.canvas_provider = lambda: self._active_canvas()
         self.ai = AIPanel(lambda: self.doc, self._on_ai_result)
 
         # Добавляем слоевые операции в контекстное меню холста
@@ -463,6 +466,7 @@ class MainWindow(QMainWindow):
 
         layers_menu = mb.addMenu("С&лои")
         layers_menu.addAction("Новый слой", self.layers.add_layer, "Ctrl+Shift+N")
+        layers_menu.addAction("Новый векторный слой", self.layers.add_vector_layer)
         layers_menu.addAction("Дублировать слой", self.layers.duplicate_layer, "Ctrl+J")
         layers_menu.addAction("Копировать слой", self.layers.copy_layer, "Ctrl+Shift+C")
         layers_menu.addAction("Вставить на слой", self.layers.paste_layer, "Ctrl+Shift+V")
@@ -998,12 +1002,14 @@ class MainWindow(QMainWindow):
         Если отдельное окно с документом ещё не открыто, создаём его.
         """
         ui_event("ui.menu", action="File.Open")
+        start_dir = get_last_open_dir(self.settings)
         path, _ = QFileDialog.getOpenFileName(
-            self, "Открыть", "", file_dialog_filter()
+            self, "Открыть", start_dir, file_dialog_filter()
         )
         if not path:
             ui_event("ui.menu_cancel", action="File.Open")
             return
+        save_last_open_dir(self.settings, str(Path(path).parent))
         try:
             img = load_image(path)
         except Exception as exc:
@@ -1049,12 +1055,14 @@ class MainWindow(QMainWindow):
 
     def open_file_in_new_window(self) -> None:
         ui_event("ui.menu", action="File.OpenInNewWindow")
+        start_dir = get_last_open_dir(self.settings)
         path, _ = QFileDialog.getOpenFileName(
-            self, "Открыть в новом окне", "", file_dialog_filter()
+            self, "Открыть в новом окне", start_dir, file_dialog_filter()
         )
         if not path:
             ui_event("ui.menu_cancel", action="File.OpenInNewWindow")
             return
+        save_last_open_dir(self.settings, str(Path(path).parent))
         try:
             img = load_image(path)
         except Exception as exc:
@@ -1071,12 +1079,14 @@ class MainWindow(QMainWindow):
     def open_file_as_layer(self) -> None:
         """Добавить изображение как новый слой в текущий документ."""
         ui_event("ui.menu", action="File.OpenAsLayer")
+        start_dir = get_last_open_dir(self.settings)
         path, _ = QFileDialog.getOpenFileName(
-            self, "Добавить как слой", "", file_dialog_filter()
+            self, "Добавить как слой", start_dir, file_dialog_filter()
         )
         if not path:
             ui_event("ui.menu_cancel", action="File.OpenAsLayer")
             return
+        save_last_open_dir(self.settings, str(Path(path).parent))
         try:
             img = load_image(path)
         except Exception as exc:

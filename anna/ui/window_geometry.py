@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+import os
+from typing import TYPE_CHECKING
+from pathlib import Path
 
 from PySide6.QtCore import QPoint, QRect
 from PySide6.QtWidgets import QApplication, QWidget
@@ -120,6 +122,20 @@ def apply_last_image_window_geometry(settings: Settings, window: QWidget) -> Non
     w = max(200, min(w, 4096))
     h = max(200, min(h, 4096))
     _clamp_to_screen(window, x, y, w, h, fallback=(800, 600))
+
+
+def save_last_open_dir(settings: Settings, directory: str) -> None:
+    """Сохранить последнюю папку открытия/сохранения файла."""
+    settings.set("last_session.open_dir", directory)
+    settings.save()
+
+
+def get_last_open_dir(settings: Settings) -> str:
+    """Вернуть последнюю папку открытия, если существует, иначе домашнюю."""
+    d = settings.get("last_session.open_dir")
+    if isinstance(d, str) and os.path.isdir(d):
+        return d
+    return str(Path.home())
 
 
 def _clamp_to_screen(

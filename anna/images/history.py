@@ -154,6 +154,49 @@ def push_document_change(
     )
 
 
+
+def _path_signature(path):
+    if path is None:
+        return ""
+    try:
+        if hasattr(path, "toSvg"):
+            return path.toSvg()
+    except Exception:
+        pass
+    try:
+        return repr(path)
+    except Exception:
+        return ""
+
+
+def _vector_layer_signature(layer):
+    import json
+    try:
+        objs = []
+        for o in getattr(layer, "vector_objects", []) or []:
+            style = getattr(o, "style", None)
+            objs.append({
+                "id": getattr(o, "id", ""),
+                "kind": getattr(o, "kind", ""),
+                "name": getattr(o, "name", ""),
+                "geometry": getattr(o, "geometry", {}),
+                "opacity": getattr(o, "opacity", 1.0),
+                "visible": getattr(o, "visible", True),
+                "text": getattr(o, "text", ""),
+                "font_family": getattr(o, "font_family", ""),
+                "font_size": getattr(o, "font_size", 0),
+                "style": {
+                    "stroke_color": getattr(style, "stroke_color", None) if style else None,
+                    "stroke_width": getattr(style, "stroke_width", None) if style else None,
+                    "fill_color": getattr(style, "fill_color", None) if style else None,
+                },
+                "path": _path_signature(getattr(o, "path", None)),
+            })
+        return json.dumps(objs, sort_keys=True, default=str)
+    except Exception:
+        return repr(layer)
+
+
 def snapshots_equal(a: DocumentSnapshot, b: DocumentSnapshot) -> bool:
     """Сравнить два снимка документа (размеры, активный слой, слои)."""
     if (a.width, a.height, a.active) != (b.width, b.height, b.active):
@@ -169,8 +212,18 @@ def snapshots_equal(a: DocumentSnapshot, b: DocumentSnapshot) -> bool:
             lb.y,
         ):
             return False
-        if la.image.size != lb.image.size or la.image.tobytes() != lb.image.tobytes():
+        if getattr(la, "kind", "raster") != getattr(lb, "kind", "raster"):
             return False
+        if getattr(la, "kind", "raster") == "raster":
+            if la.image is None or lb.image is None:
+                if la.image is not lb.image:
+                    return False
+            else:
+                if la.image.size != lb.image.size or la.image.tobytes() != lb.image.tobytes():
+                    return False
+        else:
+            if _vector_layer_signature(la) != _vector_layer_signature(lb):
+                return False
     return True
 
 

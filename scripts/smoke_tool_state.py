@@ -37,29 +37,27 @@ def main() -> int:
     # подсветка активного инструмента
     def state():
         btns = [k for k, b in win.tools._buttons.items() if b.isChecked()]
-        menu = [k for k, a in win._tool_actions.items() if a.isChecked()]
-        return btns, win.tools.tools.currentText(), menu
+        return btns, win.tools.tools.currentText()
 
-    btns, combo, menu = state()
-    sync_ok = btns == ["hand"] and combo == "hand" and menu == ["hand"]
-    print("Подсветка при старте:", btns, combo, menu, sync_ok)
+    btns, combo = state()
+    sync_ok = btns == ["hand"] and combo == "hand"
+    print("Подсветка при старте:", btns, combo, sync_ok)
 
     win.canvas.set_tool("brush")
     app.processEvents()
-    btns, combo, menu = state()
-    sync2_ok = btns == ["brush"] and combo == "brush" and menu == ["brush"]
-    print("Подсветка после set_tool('brush'):", btns, combo, menu, sync2_ok)
+    btns, combo = state()
+    sync2_ok = btns == ["brush"] and combo == "brush"
+    print("Подсветка после set_tool('brush'):", btns, combo, sync2_ok)
 
-    win.tools._buttons["select_rect"].click()
+    win.tools._buttons["select"].click()
     app.processEvents()
-    btns, combo, menu = state()
+    btns, combo = state()
     sync3_ok = (
         win.canvas.tool == "select_rect"
-        and btns == ["select_rect"]
+        and btns == ["select"]
         and combo == "select_rect"
-        and menu == ["select_rect"]
     )
-    print("Клик по кнопке 'Прямоуг. выделение':", win.canvas.tool, btns, combo, menu, sync3_ok)
+    print("Клик по кнопке 'Выделение':", win.canvas.tool, btns, combo, sync3_ok)
 
     ok = default_ok and loaded_ok and sync_ok and sync2_ok and sync3_ok
     print("Всё работает:", ok)

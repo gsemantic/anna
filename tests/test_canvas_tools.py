@@ -60,7 +60,7 @@ def test_pen_draws_polyline(app):
     canvas.brush_color = QColor(0, 0, 0)
     canvas._pen_points = [QPoint(3, 3), QPoint(20, 3), QPoint(20, 20)]
     canvas._finish_pen()
-    img = canvas.document.layers[canvas.document.active].image
+    img = canvas.document.flattened()
     assert img.getpixel((10, 3))[:3] == (0, 0, 0)
     assert canvas._pen_points == []
 
@@ -71,7 +71,7 @@ def test_shape_draws_rect(app):
     canvas._shape_start = QPoint(5, 5)
     canvas._shape_end = QPoint(25, 20)
     canvas._finish_shape()
-    img = canvas.document.layers[canvas.document.active].image
+    img = canvas.document.flattened()
     # Верхняя сторона прямоугольника
     assert img.getpixel((15, 5))[:3] == (0, 0, 0)
     # Внутри — не закрашено (контур)
