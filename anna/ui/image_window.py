@@ -118,11 +118,12 @@ class ImageWindow(QMainWindow):
         self.canvas.viewChanged.connect(self._sync_zoom_slider)
         self.canvas.guidesChanged.connect(self._update_rulers)
 
-        self._build_menu()
         self._build_fullscreen_shortcut()
         self.apply_theme(theme)
         if self.doc is not None:
             self.canvas._fit_to_view()
+        # В окне документа собственного меню нет: все команды живут в главном окне.
+        self.menuBar().setVisible(False)
 
     def changeEvent(self, event) -> None:  # noqa: N802
         if event.type() == QEvent.ActivationChange and self.isActiveWindow():
@@ -398,130 +399,6 @@ class ImageWindow(QMainWindow):
             return
         dx, dy = dlg.chosen()
         self._set_ruler_origin(dx, dy)
-
-    def _build_menu(self) -> None:
-        file_menu = self.menuBar().addMenu("&Файл")
-        file_menu.addAction("&Открыть...", self.open_file, "Ctrl+O")
-        file_menu.addAction("&Сохранить", self.save_file, "Ctrl+S")
-        file_menu.addAction("Сохранить как...", self.save_file_as, "Ctrl+Shift+S")
-        file_menu.addSeparator()
-        file_menu.addAction("Сохранить проект (.anna)...", self.save_project)
-        file_menu.addAction("Открыть проект (.anna)...", self.open_project)
-        file_menu.addAction("Экспорт SVG...", self.export_svg)
-        file_menu.addSeparator()
-        file_menu.addAction("&Закрыть", self.close, "Ctrl+W")
-
-        edit_menu = self.menuBar().addMenu("&Правка")
-        edit_menu.addAction("Отменить", lambda: self.canvas.undo() if self.canvas else None, "Ctrl+Z")
-        edit_menu.addAction("Повторить", lambda: self.canvas.redo() if self.canvas else None, "Ctrl+Shift+Z")
-        edit_menu.addSeparator()
-        edit_menu.addAction("Вырезать", lambda: self.canvas.cut_selection() if self.canvas else None, "Ctrl+X")
-        edit_menu.addAction("Копировать", lambda: self.canvas.copy_selection() if self.canvas else None, "Ctrl+C")
-        edit_menu.addAction("Вставить", lambda: self.canvas.paste_selection() if self.canvas else None, "Ctrl+V")
-        edit_menu.addSeparator()
-        edit_menu.addAction("Выделить всё", lambda: self.canvas.select_all() if self.canvas else None, "Ctrl+A")
-        edit_menu.addAction("Очистить выделение", lambda: self.canvas.clear_selection() if self.canvas else None)
-        edit_menu.addSeparator()
-        edit_menu.addAction("Новый векторный слой", lambda: self.canvas.add_vector_layer() if self.canvas else None)
-        edit_menu.addAction("Растеризовать векторный слой", lambda: self.canvas.vector_to_raster() if self.canvas else None)
-        edit_menu.addAction("Растр → вектор (трассировка)", lambda: self.canvas.raster_to_vector() if self.canvas else None)
-        edit_menu.addAction("Вектор → выделение", lambda: self.canvas.vector_to_selection() if self.canvas else None)
-        edit_menu.addAction("Выделение → вектор", lambda: self.canvas.selection_to_vector() if self.canvas else None)
-
-        view_menu = self.menuBar().addMenu("&Вид")
-        self._view_menu = view_menu  # удержание для тестов / внешнего доступа
-        # Активный инструмент — подменю
-        self._tool_actions: dict[str, QAction] = {}
-        tool_submenu = view_menu.addMenu("Активный инструмент")
-        # Выделение — подменю с формами
-        select_forms = [f[0] for f in SELECT_FORMS]
-        select_sub = tool_submenu.addMenu("Выделение")
-        for form_id, glyph, ftitle, fshortcut in SELECT_FORMS:
-            act = QAction(f"{glyph} {ftitle}", self, checkable=True)
-            if fshortcut:
-                act.setShortcut(QKeySequence(fshortcut))
-            act.setChecked(form_id == self.canvas.tool)
-            act.toggled.connect(lambda checked, fid=form_id: checked and self.canvas.set_tool(fid))
-            select_sub.addAction(act)
-            self._tool_actions[form_id] = act
-        shape_forms = [f[0] for f in SHAPE_FORMS]
-        shape_sub = tool_submenu.addMenu("Фигуры")
-        for form_id, glyph, ftitle, fshortcut in SHAPE_FORMS:
-            act = QAction(f"{glyph} {ftitle}", self, checkable=True)
-            if fshortcut:
-                act.setShortcut(QKeySequence(fshortcut))
-            act.setChecked(form_id == self.canvas.tool)
-            act.toggled.connect(lambda checked, fid=form_id: checked and self.canvas.set_tool(fid))
-            shape_sub.addAction(act)
-            self._tool_actions[form_id] = act
-        for key, _, title, shortcut in TOOLS:
-            if key == "select" or key in select_forms:
-                continue
-            if key == "shape" or key in shape_forms:
-                continue
-            act = QAction(title, self, checkable=True)
-            if shortcut:
-                act.setShortcut(QKeySequence(shortcut))
-            act.setChecked(key == self.canvas.tool)
-
-            def _set_tool(checked, k=key):
-                if checked:
-                    self.canvas.set_tool(k)
-
-            act.toggled.connect(_set_tool)
-            tool_submenu.addAction(act)
-            self._tool_actions[key] = act
-        self.canvas.toolChanged.connect(self._sync_tool_menu)
-        view_menu.addSeparator()
-        # Сетка на холсте
-        act_grid = QAction("Показывать сетку", self, checkable=True)
-        act_grid.setChecked(self.canvas.show_grid)
-        act_grid.setShortcut(QKeySequence("Ctrl+'"))
-        act_grid.toggled.connect(self._toggle_grid)
-        view_menu.addAction(act_grid)
-        # Линейки
-        act_rulers = QAction("Показывать линейки", self, checkable=True)
-        act_rulers.setChecked(self._h_ruler.isVisible())
-        act_rulers.setShortcut(QKeySequence("Ctrl+R"))
-        act_rulers.toggled.connect(self._toggle_rulers)
-        view_menu.addAction(act_rulers)
-        view_menu.addSeparator()
-        act_step = QAction("Шаг сетки и линейки…", self)
-        act_step.triggered.connect(self._on_grid_step_dialog)
-        view_menu.addAction(act_step)
-        # Смещение начала отсчёта (ноль линейки) — произвольная точка
-        act_origin = QAction("Сместить ноль линейки…", self)
-        act_origin.triggered.connect(self._on_move_ruler_origin)
-        view_menu.addAction(act_origin)
-        act_origin_reset = QAction("Ноль — в левый верхний угол", self)
-        act_origin_reset.triggered.connect(lambda: self._set_ruler_origin(0, 0))
-        view_menu.addAction(act_origin_reset)
-        view_menu.addSeparator()
-        act_guides = QAction("Направляющие…", self)
-        act_guides.triggered.connect(self._on_guides_dialog)
-        view_menu.addAction(act_guides)
-        act_remove_guides = QAction("Снять все направляющие", self)
-        act_remove_guides.triggered.connect(self.remove_guides)
-        view_menu.addAction(act_remove_guides)
-        act_origin_guides = QAction("Ноль по направляющим…", self)
-        act_origin_guides.triggered.connect(self._on_origin_by_guides)
-        view_menu.addAction(act_origin_guides)
-        view_menu.addSeparator()
-        act_zoom_in = QAction("Увеличить масштаб", self)
-        act_zoom_in.triggered.connect(self._zoom_in)
-        view_menu.addAction(act_zoom_in)
-        act_zoom_out = QAction("Уменьшить масштаб", self)
-        act_zoom_out.triggered.connect(self._zoom_out)
-        view_menu.addAction(act_zoom_out)
-        act_zoom_reset = QAction("Масштаб 100%", self)
-        act_zoom_reset.triggered.connect(lambda: self.canvas.set_zoom(1.0) if self.canvas else None)
-        view_menu.addAction(act_zoom_reset)
-        view_menu.addSeparator()
-        act_fs = QAction("Полноэкранный режим", self, checkable=True)
-        act_fs.setShortcut(QKeySequence(Qt.Key_F11))
-        act_fs.triggered.connect(self.toggle_fullscreen)
-        view_menu.addAction(act_fs)
-        self._fullscreen_action = act_fs
 
     def _build_fullscreen_shortcut(self) -> None:
         """Глобальный хоткей F11 для окна (работает при любом фокусе)."""

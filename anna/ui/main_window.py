@@ -359,96 +359,25 @@ class MainWindow(QMainWindow):
     def _build_menu(self) -> None:
         mb = self.menuBar()
 
+        # --- Файл ---
         file_menu = mb.addMenu("&Файл")
         file_menu.addAction("&Новый документ...", self.new_document, "Ctrl+N")
         file_menu.addAction("&Открыть...", self.open_file, QKeySequence.Open)
         file_menu.addAction("Открыть в новом окне...", self.open_file_in_new_window, "Ctrl+Shift+O")
         file_menu.addAction("Открыть по URL...", self.open_url_dialog)
+        file_menu.addAction("Открыть проект (.anna)...", self._iw_open_project)
+        file_menu.addSeparator()
         file_menu.addAction("&Сохранить", self.save_file, "Ctrl+S")
         file_menu.addAction("Сохранить как...", self.save_file_as, "Ctrl+Shift+S")
+        file_menu.addAction("Сохранить проект (.anna)...", self._iw_save_project)
+        file_menu.addAction("Экспорт SVG...", self._iw_export_svg)
         file_menu.addAction("Параметры сохранения...", self.save_options_dialog)
+        file_menu.addSeparator()
+        file_menu.addAction("Закрыть документ", self._iw_close, "Ctrl+W")
         file_menu.addSeparator()
         file_menu.addAction("Выход", self.close, "Ctrl+Q")
 
-        view_menu = mb.addMenu("&Вид")
-        view_menu.setObjectName("viewMenu")
-        self._view_menu = view_menu
-        for key, win in self.docks.windows.items():
-            # Пустой холст не показываем переключателем: вместо него пункт
-            # «Холст» открывает окно с документом.
-            if key == "canvas":
-                continue
-            self._add_view_action(view_menu, key, win)
-        # Пункт «Холст» — открывает окно с документом (не пустой холст).
-        canvas_menu_act = QAction("&Холст", self)
-        canvas_menu_act.triggered.connect(self.open_canvas_with_document)
-        view_menu.addAction(canvas_menu_act)
-        # Панель инструментов — отдельное окно (не док), поэтому пункт меню
-        # заводим вручную: иначе после закрытия окна его было не вернуть.
-        tools_act = QAction("&Инструменты", self, checkable=True)
-        tools_act.setShortcut(QKeySequence("Ctrl+T"))
-        tools_act.setChecked(self.tools.isVisible())
-        tools_act.toggled.connect(self._toggle_tools_window)
-        view_menu.addAction(tools_act)
-        self._tools_action = tools_act
-        view_menu.addSeparator()
-        view_menu.addAction("Разложить по сетке", self.docks.arrange_grid)
-        view_menu.addAction("Сохранить состояние", self._save_layout)
-        view_menu.addSeparator()
-        act_fs = QAction("Полноэкранный режим", self, checkable=True)
-        act_fs.setShortcut(QKeySequence(Qt.Key_F11))
-        act_fs.triggered.connect(self.toggle_fullscreen)
-        view_menu.addAction(act_fs)
-        self._fullscreen_action = act_fs
-        # QShortcut для F11 (работает при любом фокусе окна)
-        self._fs_shortcut = QShortcut(QKeySequence(Qt.Key_F11), self)
-        self._fs_shortcut.activated.connect(self.toggle_fullscreen)
-        from .zoom_utils import install_zoom_shortcuts
-
-        install_zoom_shortcuts(self, self._zoom_in, self._zoom_out)
-
-        grid_menu = view_menu.addMenu("Сетка")
-        self._grid_actions: dict[str, QAction] = {}
-
-        act_grid = QAction("Показывать сетку", self, checkable=True)
-        act_grid.setChecked(self.docks.grid_on)
-        act_grid.toggled.connect(self._set_grid_visible)
-        grid_menu.addAction(act_grid)
-        self._grid_actions["enabled"] = act_grid
-
-        act_snap = QAction("Примагничивать к сетке", self, checkable=True)
-        act_snap.setChecked(self.docks.snap)
-        act_snap.toggled.connect(self._set_grid_snap)
-        grid_menu.addAction(act_snap)
-        self._grid_actions["snap"] = act_snap
-
-        grid_menu.addSeparator()
-        for size in (10, 20, 40, 80):
-            act = QAction(f"Шаг {size} px", self, checkable=True)
-            act.setChecked(self.docks.cell == size)
-            act.triggered.connect(lambda _=False, s=size: self._set_grid_cell(s))
-            grid_menu.addAction(act)
-            self._grid_actions[f"cell_{size}"] = act
-
-        # Шаг сетки холста / делений линейки (px изображения), общий для всех окон
-        act_step = QAction("Шаг сетки и линейки…", self)
-        act_step.triggered.connect(self._on_set_grid_step)
-        grid_menu.addAction(act_step)
-
-        theme_menu = mb.addMenu("О&формление")
-        self._theme_actions: dict[str, QAction] = {}
-        for name in theme_names():
-            act = QAction(name, self, checkable=True)
-            act.setChecked(name == self.theme.name)
-
-            def _set_theme(checked, n=name):
-                if checked:
-                    self.set_theme(n)
-
-            act.toggled.connect(_set_theme)
-            theme_menu.addAction(act)
-            self._theme_actions[name] = act
-
+        # --- Правка ---
         edit_menu = mb.addMenu("&Правка")
         self._undo_act = edit_menu.addAction("Отменить", self._undo, "Ctrl+Z")
         self._redo_act = edit_menu.addAction("Повторить", self._redo, "Ctrl+Shift+Z")
@@ -462,8 +391,16 @@ class MainWindow(QMainWindow):
         edit_menu.addAction("Выделить всё", self._selection_all, "Ctrl+A")
         edit_menu.addAction("Очистить выделение", self._selection_clear)
         edit_menu.addAction("Инвертировать выделение", self._selection_invert, "Ctrl+I")
+        edit_menu.addSeparator()
+        # Векторные операции — делегируются активному окну документа
+        edit_menu.addAction("Новый векторный слой", self._iw_add_vector_layer)
+        edit_menu.addAction("Растеризовать векторный слой", self._iw_vector_to_raster)
+        edit_menu.addAction("Растр → вектор (трассировка)", self._iw_raster_to_vector)
+        edit_menu.addAction("Вектор → выделение", self._iw_vector_to_selection)
+        edit_menu.addAction("Выделение → вектор", self._iw_selection_to_vector)
         self._sync_history_actions()
 
+        # --- Слои ---
         layers_menu = mb.addMenu("С&лои")
         layers_menu.addAction("Новый слой", self.layers.add_layer, "Ctrl+Shift+N")
         layers_menu.addAction("Новый векторный слой", self.layers.add_vector_layer)
@@ -480,29 +417,170 @@ class MainWindow(QMainWindow):
         layers_menu.addSeparator()
         layers_menu.addAction("Удалить слой", self.layers.remove_layer)
 
+        # --- Профили ---
         prof_menu = mb.addMenu("Про&фили")
         prof_menu.addAction("Сохранить профиль...", self._save_profile)
         prof_menu.addAction("Загрузить профиль...", self._load_profile)
 
-        # Инструменты теперь в меню «Вид» (как в окне документа)
-        # Меню «Инструменты» оставляем для совместимости, но скрываем
-        # (можно удалить, если не нужно)
-        tools_menu = mb.addMenu("Инстру&менты")
-        tools_menu.menuAction().setVisible(False)
+        # --- Вид ---
+        view_menu = mb.addMenu("&Вид")
+        view_menu.setObjectName("viewMenu")
+        self._view_menu = view_menu
+        for key, win in self.docks.windows.items():
+            if key == "canvas":
+                continue
+            self._add_view_action(view_menu, key, win)
+        canvas_menu_act = QAction("&Холст", self)
+        canvas_menu_act.triggered.connect(self.open_canvas_with_document)
+        view_menu.addAction(canvas_menu_act)
+        tools_act = QAction("&Инструменты", self, checkable=True)
+        tools_act.setShortcut(QKeySequence("Ctrl+T"))
+        tools_act.setChecked(self.tools.isVisible())
+        tools_act.toggled.connect(self._toggle_tools_window)
+        view_menu.addAction(tools_act)
+        self._tools_action = tools_act
+        view_menu.addSeparator()
+        view_menu.addAction("Разложить по сетке", self.docks.arrange_grid)
+        view_menu.addAction("Сохранить состояние", self._save_layout)
+        view_menu.addSeparator()
+        act_fs = QAction("Полноэкранный режим", self, checkable=True)
+        act_fs.setShortcut(QKeySequence(Qt.Key_F11))
+        act_fs.triggered.connect(self.toggle_fullscreen)
+        view_menu.addAction(act_fs)
+        self._fullscreen_action = act_fs
+        self._fs_shortcut = QShortcut(QKeySequence(Qt.Key_F11), self)
+        self._fs_shortcut.activated.connect(self.toggle_fullscreen)
+        from .zoom_utils import install_zoom_shortcuts
+        install_zoom_shortcuts(self, self._zoom_in, self._zoom_out)
 
-        # Меню «Вид» уже создано выше: раньше здесь его искали как QMenuBar
-        # среди детей menuBar, не находили и добавляли второе меню «Вид».
-        view_menu = self._view_menu
+        # Активный инструмент (делегируется активному холсту)
+        tool_submenu = view_menu.addMenu("Активный инструмент")
+        self._tool_actions: dict[str, QAction] = {}
+        from .tools_panel import SELECT_FORMS, SELECT_FORM_IDS, SHAPE_FORMS, SHAPE_FORM_IDS, TOOLS, TOOL_GROUPS
+        select_sub = tool_submenu.addMenu("Выделение")
+        for form_id, glyph, ftitle, fshortcut in SELECT_FORMS:
+            act = QAction(f"{glyph} {ftitle}", self, checkable=True)
+            if fshortcut:
+                act.setShortcut(QKeySequence(fshortcut))
+            act.setChecked(False)
+            act.toggled.connect(lambda checked, fid=form_id: checked and self._iw_set_tool(fid))
+            select_sub.addAction(act)
+            self._tool_actions[form_id] = act
+        shape_sub = tool_submenu.addMenu("Фигуры")
+        for form_id, glyph, ftitle, fshortcut in SHAPE_FORMS:
+            act = QAction(f"{glyph} {ftitle}", self, checkable=True)
+            if fshortcut:
+                act.setShortcut(QKeySequence(fshortcut))
+            act.setChecked(False)
+            act.toggled.connect(lambda checked, fid=form_id: checked and self._iw_set_tool(fid))
+            shape_sub.addAction(act)
+            self._tool_actions[form_id] = act
+        for key, _, title, shortcut in TOOLS:
+            if key == "select" or key in SELECT_FORM_IDS:
+                continue
+            if key == "shape" or key in SHAPE_FORM_IDS:
+                continue
+            act = QAction(title, self, checkable=True)
+            if shortcut:
+                act.setShortcut(QKeySequence(shortcut))
+            act.setChecked(False)
+            act.toggled.connect(lambda checked, k=key: checked and self._iw_set_tool(k))
+            tool_submenu.addAction(act)
+            self._tool_actions[key] = act
 
-        # Добавляем раздел инструментов в меню «Вид»
-        from .tools_panel import TOOLS, TOOL_GROUPS
+        view_menu.addSeparator()
+        # Сетка на холсте (активное окно документа)
+        act_grid = QAction("Показывать сетку", self, checkable=True)
+        act_grid.setShortcut(QKeySequence("Ctrl+'"))
+        act_grid.setChecked(True)
+        act_grid.toggled.connect(self._iw_toggle_grid)
+        view_menu.addAction(act_grid)
+        # Линейки
+        act_rulers = QAction("Показывать линейки", self, checkable=True)
+        act_rulers.setShortcut(QKeySequence("Ctrl+R"))
+        act_rulers.setChecked(True)
+        act_rulers.toggled.connect(self._iw_toggle_rulers)
+        view_menu.addAction(act_rulers)
+        view_menu.addSeparator()
+        act_step = QAction("Шаг сетки и линейки…", self)
+        act_step.triggered.connect(self._on_set_grid_step)
+        view_menu.addAction(act_step)
+        act_origin = QAction("Сместить ноль линейки…", self)
+        act_origin.triggered.connect(self._iw_move_ruler_origin)
+        view_menu.addAction(act_origin)
+        act_origin_reset = QAction("Ноль — в левый верхний угол", self)
+        act_origin_reset.triggered.connect(lambda: self._iw_set_ruler_origin(0, 0))
+        view_menu.addAction(act_origin_reset)
+        view_menu.addSeparator()
+        act_guides = QAction("Направляющие…", self)
+        act_guides.triggered.connect(self._iw_guides_dialog)
+        view_menu.addAction(act_guides)
+        act_remove_guides = QAction("Снять все направляющие", self)
+        act_remove_guides.triggered.connect(self._iw_remove_guides)
+        view_menu.addAction(act_remove_guides)
+        act_origin_guides = QAction("Ноль по направляющим…", self)
+        act_origin_guides.triggered.connect(self._iw_origin_by_guides)
+        view_menu.addAction(act_origin_guides)
+        view_menu.addSeparator()
+        act_zoom_in = QAction("Увеличить масштаб", self)
+        act_zoom_in.triggered.connect(self._zoom_in)
+        view_menu.addAction(act_zoom_in)
+        act_zoom_out = QAction("Уменьшить масштаб", self)
+        act_zoom_out.triggered.connect(self._zoom_out)
+        view_menu.addAction(act_zoom_out)
+        act_zoom_reset = QAction("Масштаб 100%", self)
+        act_zoom_reset.triggered.connect(lambda: self._active_canvas().set_zoom(1.0) if self._active_canvas() else None)
+        view_menu.addAction(act_zoom_reset)
+        view_menu.addSeparator()
 
-        # Подменю «Инструменты панели» — выбор, какие инструменты видны в панели
+        # Сетка рабочей области (главное окно)
+        grid_menu = view_menu.addMenu("Сетка (рабочая область)")
+        self._grid_actions: dict[str, QAction] = {}
+
+        act_g = QAction("Показывать сетку", self, checkable=True)
+        act_g.setChecked(self.docks.grid_on)
+        act_g.toggled.connect(self._set_grid_visible)
+        grid_menu.addAction(act_g)
+        self._grid_actions["enabled"] = act_g
+
+        act_snap = QAction("Примагничивать к сетке", self, checkable=True)
+        act_snap.setChecked(self.docks.snap)
+        act_snap.toggled.connect(self._set_grid_snap)
+        grid_menu.addAction(act_snap)
+        self._grid_actions["snap"] = act_snap
+
+        grid_menu.addSeparator()
+        for size in (10, 20, 40, 80):
+            act = QAction(f"Шаг {size} px", self, checkable=True)
+            act.setChecked(self.docks.cell == size)
+            act.triggered.connect(lambda _=False, s=size: self._set_grid_cell(s))
+            grid_menu.addAction(act)
+            self._grid_actions[f"cell_{size}"] = act
+
+        act_step2 = QAction("Шаг сетки и линейки…", self)
+        act_step2.triggered.connect(self._on_set_grid_step)
+        grid_menu.addAction(act_step2)
+
+        # Оформление (темы) — подменю в Вид
+        theme_menu = view_menu.addMenu("Оформление")
+        self._theme_actions: dict[str, QAction] = {}
+        for name in theme_names():
+            act = QAction(name, self, checkable=True)
+            act.setChecked(name == self.theme.name)
+
+            def _set_theme(checked, n=name):
+                if checked:
+                    self.set_theme(n)
+
+            act.toggled.connect(_set_theme)
+            theme_menu.addAction(act)
+            self._theme_actions[name] = act
+
+        # Инструменты панели
         active_submenu = view_menu.addMenu("Инструменты панели")
         self._active_tool_actions: list[QAction] = []
-        self._active_tool_set: set[str] = {t[0] for t in TOOLS}  # по умолчанию все
+        self._active_tool_set: set[str] = {t[0] for t in TOOLS}
 
-        # Собираем все tool_id, входящие в группы
         grouped_ids: set[str] = set()
         for _, ids in TOOL_GROUPS:
             grouped_ids.update(ids)
@@ -522,7 +600,6 @@ class MainWindow(QMainWindow):
                 self.tools.set_active_tools(self._active_tool_set)
             return _toggle
 
-        # Сначала добавляем элементы групп в подменю
         for group_title, ids in TOOL_GROUPS:
             sub = active_submenu.addMenu(group_title)
             for tool_id in ids:
@@ -533,7 +610,6 @@ class MainWindow(QMainWindow):
                 sub.addAction(act)
                 self._active_tool_actions.append((tool_id, act))
 
-        # Добавляем разделитель и одиночные инструменты (вне групп)
         solo = [t for t in TOOLS if t[0] not in grouped_ids]
         if solo:
             active_submenu.addSeparator()
@@ -544,13 +620,113 @@ class MainWindow(QMainWindow):
                 active_submenu.addAction(act)
                 self._active_tool_actions.append((tool_id, act))
 
-        # Синхронизируем галки с восстановленным _active_tools из панели
         active_from_panel = getattr(self.tools, "_active_tools", None)
         if active_from_panel is not None:
             for tid, act in self._active_tool_actions:
                 act.blockSignals(True)
                 act.setChecked(tid in active_from_panel)
                 act.blockSignals(False)
+
+    # --- делегирование команд окна документа ---
+    def _iw(self):
+        return self._active_image_window()
+
+    def _iw_open_project(self):
+        win = self._iw()
+        if win is not None:
+            win.open_project()
+
+    def _iw_save_project(self):
+        win = self._iw()
+        if win is not None:
+            win.save_project()
+
+    def _iw_export_svg(self):
+        win = self._iw()
+        if win is not None:
+            win.export_svg()
+
+    def _iw_close(self):
+        win = self._iw()
+        if win is not None:
+            win.close()
+
+    def _iw_add_vector_layer(self):
+        win = self._iw()
+        if win is not None and win.canvas is not None:
+            win.canvas.add_vector_layer()
+
+    def _iw_vector_to_raster(self):
+        win = self._iw()
+        if win is not None and win.canvas is not None:
+            win.canvas.vector_to_raster()
+
+    def _iw_raster_to_vector(self):
+        win = self._iw()
+        if win is not None and win.canvas is not None:
+            win.canvas.raster_to_vector()
+
+    def _iw_vector_to_selection(self):
+        win = self._iw()
+        if win is not None and win.canvas is not None:
+            win.canvas.vector_to_selection()
+
+    def _iw_selection_to_vector(self):
+        win = self._iw()
+        if win is not None and win.canvas is not None:
+            win.canvas.selection_to_vector()
+
+    def _iw_set_tool(self, key):
+        win = self._iw()
+        if win is not None and win.canvas is not None:
+            win.canvas.set_tool(key)
+        self._sync_tool_menu_main(key)
+
+    def _sync_tool_menu_main(self, key):
+        for k, act in getattr(self, "_tool_actions", {}).items():
+            act.blockSignals(True)
+            act.setChecked(k == key)
+            act.blockSignals(False)
+
+    def _iw_toggle_grid(self, enabled):
+        win = self._iw()
+        if win is not None:
+            win._toggle_grid(enabled)
+
+    def _iw_toggle_rulers(self, enabled):
+        win = self._iw()
+        if win is not None:
+            win._toggle_rulers(enabled)
+
+    def _iw_move_ruler_origin(self):
+        win = self._iw()
+        if win is not None:
+            win._on_move_ruler_origin()
+
+    def _iw_set_ruler_origin(self, x, y=None):
+        win = self._iw()
+        if win is not None:
+            win._set_ruler_origin(x, y)
+
+    def _iw_guides_dialog(self):
+        win = self._iw()
+        if win is not None:
+            win._on_guides_dialog()
+
+    def _iw_remove_guides(self):
+        win = self._iw()
+        if win is not None:
+            win.remove_guides()
+
+    def _iw_origin_by_guides(self):
+        win = self._iw()
+        if win is not None:
+            win._on_origin_by_guides()
+
+    def _iw_toggle_fullscreen(self):
+        win = self._iw()
+        if win is not None:
+            win.toggle_fullscreen()
 
     # --- сетка ---
     def _set_grid_visible(self, enabled: bool) -> None:
@@ -627,6 +803,10 @@ class MainWindow(QMainWindow):
     def _active_canvas(self):
         """Холст активного окна документа (или встроенный)."""
         return self.focus_tracker.active_canvas() or self.canvas
+
+    def _active_image_window(self):
+        """Активное окно документа (или последнее)."""
+        return self.focus_tracker.active_window or self.focus_tracker.last_window
 
     def _zoom_in(self) -> None:
         canvas = self._active_canvas()
@@ -898,6 +1078,16 @@ class MainWindow(QMainWindow):
         # Панель инструментов привязывается к активному холсту
         if win.canvas is not None:
             self.tools.set_canvas(win.canvas)
+            try:
+                self._sync_tool_menu_main(win.canvas.tool)
+            except Exception:
+                pass
+            if not hasattr(self, "_tool_sync_connected"):
+                self._tool_sync_connected = True
+            try:
+                win.canvas.toolChanged.connect(self._sync_tool_menu_main)
+            except Exception:
+                pass
         # НЕ поднимаем окно инструментов здесь: raise_() на Qt.Tool-окне делает
         # его активным и отбирает фокус у окна документа, из-за чего клики по
         # панелям «Слои»/«История» не доходят. WindowStaysOnTopHint и так
