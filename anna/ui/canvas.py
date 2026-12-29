@@ -344,6 +344,9 @@ class Canvas(QWidget):
         brush = BrushTool(self)
         self._tools["brush"] = brush
         self._tools["eraser"] = brush
+        from .tools.eraser_variants import BackgroundEraserTool, MagicEraserTool
+        self._tools["background_eraser"] = BackgroundEraserTool(self)
+        self._tools["magic_eraser"] = MagicEraserTool(self)
         self._tools["crop"] = CropTool(self)
         self._tools["blur"] = BlurTool(self)
         from .tools.sharpen import SharpenTool

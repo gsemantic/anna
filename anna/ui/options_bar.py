@@ -67,7 +67,7 @@ class OptionsBar(QWidget):
             return
 
         tool = getattr(canvas, "tool", "")
-        if tool in ("brush", "eraser", "blur", "clone", "heal", "dodge", "burn", "sponge"):
+        if tool in ("brush", "eraser", "blur", "clone", "heal", "dodge", "burn", "sponge", "background_eraser", "magic_eraser"):
             self._add(self._label("Размер:"))
             size = QSpinBox()
             size.setRange(1, 256)
