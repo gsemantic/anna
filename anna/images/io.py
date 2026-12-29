@@ -7,6 +7,12 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image
+try:
+    from psd_tools import PSDImage
+    _PSD_AVAILABLE = True
+except Exception:
+    PSDImage = None
+    _PSD_AVAILABLE = False
 
 log = logging.getLogger(__name__)
 
@@ -18,6 +24,7 @@ SUPPORTED_FORMATS: dict[str, dict[str, Any]] = {
     "BMP": {"ext": [".bmp"], "alpha": False},
     "TIFF": {"ext": [".tiff", ".tif"], "alpha": True},
     "GIF": {"ext": [".gif"], "alpha": True},
+    "PSD": {"ext": [".psd"], "alpha": True},
 }
 
 # Параметры сохранения по форматам.
@@ -153,6 +160,14 @@ def format_for_filter(selected_filter: str) -> str | None:
 
 def load_image(path: str | Path) -> Image.Image:
     """Открыть изображение и вернуть PIL.Image (режим сохраняется)."""
+    path = Path(path)
+    if path.suffix.lower() == ".psd" and _PSD_AVAILABLE:
+        from psd_tools import PSDImage
+        psd = PSDImage.open(str(path))
+        img = psd.composite()
+        img.load()
+        log.info("Загружено %s: PSD %s", path, img.size)
+        return img
     img = Image.open(path)
     img.load()
     log.info("Загружено %s: %s %s", path, img.format, img.size)
@@ -183,6 +198,15 @@ def save_image(
         out = img.convert("RGBA")
     else:
         out = img.convert("RGB")
+
+    if fmt == "PSD":
+        if not _PSD_AVAILABLE:
+            raise RuntimeError("psd-tools не установлен")
+        from psd_tools import PSDImage
+        psd = PSDImage.frompil(out.convert("RGBA"))
+        psd.save(str(path))
+        log.info("Сохранено %s как PSD", path)
+        return
 
     out.save(path, format=fmt, **opts)
     log.info("Сохранено %s как %s (%s)", path, fmt, opts)

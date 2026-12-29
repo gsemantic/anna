@@ -138,6 +138,25 @@ def _obj_to_dict(o: VectorObject) -> dict:
         "font_weight": o.font_weight,
         "font_italic": o.font_italic,
         "text_align": o.text_align,
+        "text_vertical": getattr(o, "text_vertical", False),
+        "text_path": None if getattr(o, "text_path", None) is None else _path_to_commands(o.text_path),
+        "area_rect": None if getattr(o, "area_rect", None) is None else [float(o.area_rect.x()), float(o.area_rect.y()), float(o.area_rect.width()), float(o.area_rect.height())],
+        "line_height": getattr(o, "line_height", 1.2),
+        "letter_spacing": getattr(o, "letter_spacing", 0.0),
+        "baseline_shift": getattr(o, "baseline_shift", 0.0),
+        "horizontal_scale": getattr(o, "horizontal_scale", 1.0),
+        "vertical_scale": getattr(o, "vertical_scale", 1.0),
+        "underline": getattr(o, "underline", False),
+        "strikethrough": getattr(o, "strikethrough", False),
+        "all_caps": getattr(o, "all_caps", False),
+        "small_caps": getattr(o, "small_caps", False),
+        "superscript": getattr(o, "superscript", False),
+        "subscript": getattr(o, "subscript", False),
+        "wrap": getattr(o, "wrap", True),
+        "start_offset": getattr(o, "start_offset", 0.0),
+        "warp_mode": getattr(o, "warp_mode", "none"),
+        "warp_value": getattr(o, "warp_value", 0.0),
+        "warp_horizontal": getattr(o, "warp_horizontal", True),
     }
 
 
@@ -164,6 +183,25 @@ def _obj_from_dict(d: dict) -> VectorObject:
         font_weight=int(d.get("font_weight", 400)),
         font_italic=bool(d.get("font_italic", False)),
         text_align=d.get("text_align", "left"),
+        text_vertical=bool(d.get("text_vertical", False)),
+        text_path=_commands_to_path(d.get("text_path", [])) if d.get("text_path") is not None else None,
+        area_rect=None if d.get("area_rect") is None else __import__("PySide6.QtCore", fromlist=["QRectF"]).QRectF(*d.get("area_rect")),
+        line_height=float(d.get("line_height", 1.2)),
+        letter_spacing=float(d.get("letter_spacing", 0.0)),
+        baseline_shift=float(d.get("baseline_shift", 0.0)),
+        horizontal_scale=float(d.get("horizontal_scale", 1.0)),
+        vertical_scale=float(d.get("vertical_scale", 1.0)),
+        underline=bool(d.get("underline", False)),
+        strikethrough=bool(d.get("strikethrough", False)),
+        all_caps=bool(d.get("all_caps", False)),
+        small_caps=bool(d.get("small_caps", False)),
+        superscript=bool(d.get("superscript", False)),
+        subscript=bool(d.get("subscript", False)),
+        wrap=bool(d.get("wrap", True)),
+        start_offset=float(d.get("start_offset", 0.0)),
+        warp_mode=d.get("warp_mode", "none"),
+        warp_value=float(d.get("warp_value", 0.0)),
+        warp_horizontal=bool(d.get("warp_horizontal", True)),
     )
     if not o.path and o.kind == "path":
         o.path = None
@@ -176,14 +214,25 @@ def _layer_to_dict(layer: Layer, doc: ImageDocument) -> dict:
         "kind": layer.kind,
         "visible": layer.visible,
         "opacity": layer.opacity,
+        "blend": getattr(layer, "blend", "normal"),
         "x": layer.x,
         "y": layer.y,
+        "mask_visible": getattr(layer, "mask_visible", True),
+        "clipped": getattr(layer, "clipped", False),
+        "vector_mask": None if getattr(layer, "vector_mask", None) is None else _path_to_commands(layer.vector_mask),
+        "adjustment_type": getattr(layer, "adjustment_type", ""),
+        "adjustment_params": getattr(layer, "adjustment_params", {}) or {},
     }
     if layer.kind == "raster":
         if layer.image is not None:
             d["image"] = _img_to_b64(layer.image)
         else:
             d["image"] = None
+        m = getattr(layer, "mask", None)
+        if m is not None:
+            d["mask"] = _img_to_b64(m.convert("RGBA"))
+        else:
+            d["mask"] = None
     else:
         d["vector_objects"] = [_obj_to_dict(o) for o in layer.vector_objects]
     return d
@@ -203,8 +252,34 @@ def _layer_from_dict(d: dict, doc: ImageDocument) -> Layer:
         layer.vector_objects = [_obj_from_dict(o) for o in d.get("vector_objects", [])]
     layer.visible = bool(d.get("visible", True))
     layer.opacity = float(d.get("opacity", 1.0))
+    layer.blend = str(d.get("blend", "normal"))
     layer.x = int(d.get("x", 0))
     layer.y = int(d.get("y", 0))
+    layer.mask_visible = bool(d.get("mask_visible", True))
+    layer.clipped = bool(d.get("clipped", False))
+    # Векторная маска: сериализуем как команды пути (как path).
+    vm_cmds = d.get("vector_mask", None)
+    if vm_cmds is not None:
+        try:
+            from PySide6.QtGui import QPainterPath
+            p = _commands_to_path(vm_cmds)
+            layer.vector_mask = p if (p is not None and not p.isEmpty()) else None
+        except Exception:
+            layer.vector_mask = None
+    else:
+        layer.vector_mask = None
+    layer.adjustment_type = str(d.get("adjustment_type", ""))
+    layer.adjustment_params = dict(d.get("adjustment_params", {}) or {})
+    if kind == "raster":
+        m = d.get("mask", None)
+        if m:
+            try:
+                imgm = _b64_to_img(m)
+                layer.mask = imgm.convert("L")
+            except Exception:
+                layer.mask = None
+        else:
+            layer.mask = None
     return layer
 
 

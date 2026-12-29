@@ -52,7 +52,8 @@ def export_svg(doc: ImageDocument, path) -> None:
         if not layer.visible:
             continue
         if layer.kind == "vector":
-            g = f'<g opacity="{layer.opacity}" transform="translate({layer.x},{layer.y})">'
+            _bs = f' style="mix-blend-mode:{layer.blend}"' if getattr(layer, "blend", "normal") != "normal" else ""
+            g = f'<g opacity="{layer.opacity}" transform="translate({layer.x},{layer.y})"{_bs}>'
             lines.append(g)
             for obj in layer.vector_objects:
                 if not obj.visible:
@@ -63,7 +64,14 @@ def export_svg(doc: ImageDocument, path) -> None:
                 fill = _color(style.fill_color) if style.fill_color is not None else "none"
                 opacity = obj.opacity * layer.opacity
                 p = obj.to_path()
-                if obj.kind == "text":
+                tp = getattr(obj, "text_path", None)
+                if obj.kind == "text" and tp is not None and not tp.isEmpty():
+                    d = _path_d(tp)
+                    pid = "tp_%s" % obj.id
+                    lines.append(f'<defs><path id="{pid}" d="{d}"/></defs>')
+                    font = f'font-family="{obj.font_family}" font-size="{obj.font_size}"'
+                    lines.append(f'<text fill="{fill}" {font} opacity="{opacity}"><textPath href="#{pid}" startOffset="{getattr(obj, "start_offset", 0.0)}">{_escape(obj.text)}</textPath></text>')
+                elif obj.kind == "text" and getattr(obj, "text_path", None) is None and not getattr(obj, "text_vertical", False):
                     font = f'font-family="{obj.font_family}" font-size="{obj.font_size}"'
                     lines.append(f'<text x="{obj.geometry.get("x",0)}" y="{obj.geometry.get("y",0)}" fill="{fill}" {font} opacity="{opacity}">{_escape(obj.text)}</text>')
                 else:
@@ -76,7 +84,8 @@ def export_svg(doc: ImageDocument, path) -> None:
             buf = io.BytesIO()
             layer.image.convert("RGBA").save(buf, format="PNG")
             b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-            lines.append(f'<image x="{layer.x}" y="{layer.y}" width="{layer.image.width}" height="{layer.image.height}" href="data:image/png;base64,{b64}" opacity="{layer.opacity}"/>')
+            _bs = f' style="mix-blend-mode:{layer.blend}"' if getattr(layer, "blend", "normal") != "normal" else ""
+            lines.append(f'<image x="{layer.x}" y="{layer.y}" width="{layer.image.width}" height="{layer.image.height}" href="data:image/png;base64,{b64}" opacity="{layer.opacity}"{_bs}/>')
     lines.append("</svg>")
     Path(path).write_text("\n".join(lines), encoding="utf-8")
 

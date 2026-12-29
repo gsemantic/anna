@@ -183,8 +183,30 @@ def _vector_layer_signature(layer):
                 "opacity": getattr(o, "opacity", 1.0),
                 "visible": getattr(o, "visible", True),
                 "text": getattr(o, "text", ""),
+                "text_vertical": getattr(o, "text_vertical", False),
+                "text_path": _path_signature(getattr(o, "text_path", None)),
+                "area_rect": getattr(o, "area_rect", None),
                 "font_family": getattr(o, "font_family", ""),
                 "font_size": getattr(o, "font_size", 0),
+                "font_weight": getattr(o, "font_weight", 400),
+                "font_italic": getattr(o, "font_italic", False),
+                "text_align": getattr(o, "text_align", "left"),
+                "text_vertical": getattr(o, "text_vertical", False),
+                "line_height": getattr(o, "line_height", 1.2),
+                "letter_spacing": getattr(o, "letter_spacing", 0.0),
+                "baseline_shift": getattr(o, "baseline_shift", 0.0),
+                "horizontal_scale": getattr(o, "horizontal_scale", 1.0),
+                "vertical_scale": getattr(o, "vertical_scale", 1.0),
+                "underline": getattr(o, "underline", False),
+                "strikethrough": getattr(o, "strikethrough", False),
+                "all_caps": getattr(o, "all_caps", False),
+                "small_caps": getattr(o, "small_caps", False),
+                "superscript": getattr(o, "superscript", False),
+                "subscript": getattr(o, "subscript", False),
+                "wrap": getattr(o, "wrap", True),
+                "start_offset": getattr(o, "start_offset", 0.0),
+                "warp_mode": getattr(o, "warp_mode", "none"),
+                "warp_value": getattr(o, "warp_value", 0.0),
                 "style": {
                     "stroke_color": getattr(style, "stroke_color", None) if style else None,
                     "stroke_width": getattr(style, "stroke_width", None) if style else None,
@@ -204,14 +226,32 @@ def snapshots_equal(a: DocumentSnapshot, b: DocumentSnapshot) -> bool:
     if len(a.layers) != len(b.layers):
         return False
     for la, lb in zip(a.layers, b.layers):
-        if (la.name, la.visible, la.opacity, la.x, la.y) != (
+        if (la.name, la.visible, la.opacity, getattr(la, "blend", "normal"), la.x, la.y,
+            getattr(la, "mask_visible", True), getattr(la, "clipped", False),
+            _path_signature(getattr(la, "vector_mask", None)),
+            getattr(la, "adjustment_type", ""),
+            getattr(la, "adjustment_params", {}) or {},
+        ) != (
             lb.name,
             lb.visible,
             lb.opacity,
+            getattr(lb, "blend", "normal"),
             lb.x,
             lb.y,
+            getattr(lb, "mask_visible", True),
+            getattr(lb, "clipped", False),
+            _path_signature(getattr(lb, "vector_mask", None)),
+            getattr(lb, "adjustment_type", ""),
+            getattr(lb, "adjustment_params", {}) or {},
         ):
             return False
+        # Сравнение масок (растровых)
+        ma, mb = getattr(la, "mask", None), getattr(lb, "mask", None)
+        if (ma is None) != (mb is None):
+            return False
+        if ma is not None and mb is not None:
+            if ma.size != mb.size or ma.tobytes() != mb.tobytes():
+                return False
         if getattr(la, "kind", "raster") != getattr(lb, "kind", "raster"):
             return False
         if getattr(la, "kind", "raster") == "raster":

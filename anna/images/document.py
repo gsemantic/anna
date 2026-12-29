@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional, List
+from typing import Optional, List, Any
 
 from PIL import Image
 
@@ -21,8 +21,18 @@ class Layer:
     vector_objects: List[VectorObject] = field(default_factory=list)
     visible: bool = True
     opacity: float = 1.0
+    blend: str = "normal"  # "normal" | "multiply" | "screen" | "overlay" | "darken" | "lighten" | "color_dodge" | "color_burn" | "hard_light" | "soft_light" | "difference" | "exclusion"
     x: int = 0
     y: int = 0
+    # Растровая маска слоя (L-изображение, 0=скрыто, 255=видно); None — нет маски.
+    mask: Optional[Image.Image] = None
+    mask_visible: bool = True
+    clipped: bool = False  # обрезка по альфа слоя ниже (clipping mask)
+    # Векторная маска слоя (QPainterPath); None — нет. Применяется как альфа-маска.
+    vector_mask: Any = None
+    # Параметры корректирующего слоя (если kind == "adjustment").
+    adjustment_type: str = ""
+    adjustment_params: dict = field(default_factory=dict)
 
     def __post_init__(self):
         if self.kind == "raster" and self.image is None:
@@ -33,6 +43,7 @@ class Layer:
         from copy import deepcopy
 
         img = self.image.copy() if self.image is not None else None
+        mask = self.mask.copy() if self.mask is not None else None
         return Layer(
             name=self.name,
             kind=self.kind,
@@ -40,8 +51,15 @@ class Layer:
             vector_objects=[o.copy() for o in self.vector_objects],
             visible=self.visible,
             opacity=self.opacity,
+            blend=self.blend,
             x=self.x,
             y=self.y,
+            mask=mask,
+            mask_visible=self.mask_visible,
+            clipped=self.clipped,
+            vector_mask=self.vector_mask,
+            adjustment_type=self.adjustment_type,
+            adjustment_params=dict(self.adjustment_params or {}),
         )
 
     @property
@@ -97,11 +115,65 @@ class ImageDocument:
             if layer.kind == "raster":
                 layer_canvas = Image.new("RGBA", base.size, (0, 0, 0, 0))
                 layer_canvas.paste(img, (layer.x, layer.y))
-                base.alpha_composite(layer_canvas)
-            else:
-                # векторный слой уже в координатах документа с учётом layer.x/y внутри рендера?
-                # render_vector_layer рисует со смещением layer.x/y, поэтому composite напрямую
-                base.alpha_composite(img)
+                img = layer_canvas
+                # Растровая маска слоя (0=скрыто, 255=видно).
+                mask = getattr(layer, "mask", None)
+                if mask is not None and getattr(layer, "mask_visible", True):
+                    m = mask.convert("L")
+                    if m.size != img.size:
+                        m = m.resize(img.size)
+                    from PIL import ImageChops
+                    alpha = img.getchannel("A")
+                    img = img.copy()
+                    img.putalpha(ImageChops.multiply(alpha, m))
+            # применяем blend mode (для raster img уже со смещением)
+            # Векторная маска слоя (QPainterPath) -> растеризуем в L-маску.
+            vm = getattr(layer, "vector_mask", None)
+            if vm is not None:
+                try:
+                    from PySide6.QtGui import QPainter, QImage, QBrush
+                    from PySide6.QtCore import Qt
+                    qw, qh = img.size
+                    qimg = QImage(qw, qh, QImage.Format_Grayscale8)
+                    qimg.fill(0)
+                    qp = QPainter(qimg)
+                    qp.setRenderHint(QPainter.Antialiasing, True)
+                    qp.setBrush(QBrush(Qt.white))
+                    qp.setPen(Qt.NoPen)
+                    qp.drawPath(vm)
+                    qp.end()
+                    vm_mask = Image.frombytes("L", (qimg.width(), qimg.height()), qimg.bits().tobytes())
+                    if vm_mask.size != img.size:
+                        vm_mask = vm_mask.resize(img.size)
+                    alpha = img.getchannel("A")
+                    img = img.copy()
+                    img.putalpha(ImageChops.multiply(alpha, vm_mask))
+                except Exception:
+                    pass
+            # Корректирующий слой: применяем цветокоррекцию к базе.
+            if getattr(layer, "kind", "raster") == "adjustment" and getattr(layer, "adjustment_type", ""):
+                params = getattr(layer, "adjustment_params", {}) or {}
+                try:
+                    from PIL import ImageEnhance
+                    if "brightness" in params:
+                        base = ImageEnhance.Brightness(base).enhance(float(params["brightness"]))
+                    if "contrast" in params:
+                        base = ImageEnhance.Contrast(base).enhance(float(params["contrast"]))
+                    if "saturation" in params:
+                        base = ImageEnhance.Color(base).enhance(float(params["saturation"]))
+                except Exception:
+                    pass
+                continue
+            # Clipping mask: обрезать по альфа слоя ниже (base)
+            if getattr(layer, "clipped", False):
+                base_alpha = base.getchannel("A")
+                if base_alpha.size != img.size:
+                    base_alpha = base_alpha.resize(img.size)
+                from PIL import ImageChops
+                a = img.getchannel("A")
+                img = img.copy()
+                img.putalpha(ImageChops.multiply(a, base_alpha))
+            base = _composite_blend(base, img, getattr(layer, "blend", "normal"))
         return base
 
     # --- операции со слоями ---
@@ -169,8 +241,8 @@ class ImageDocument:
                 alpha = img.getchannel("A").point(lambda a: int(a * layer.opacity))
                 img = img.copy()
                 img.putalpha(alpha)
-            base.alpha_composite(img)
-        merged = Layer(name, base, "raster", [], True, 1.0)
+            base = _composite_blend(base, img, getattr(layer, "blend", "normal"))
+        merged = Layer(name, base, "raster", [], True, 1.0, "normal")
         first = idx[0]
         for i in reversed(idx):
             self.layers.pop(i)
@@ -217,6 +289,7 @@ class ImageDocument:
                 crop_h = h
                 if crop_x >= layer.image.width or crop_y >= layer.image.height or crop_x + crop_w <= 0 or crop_y + crop_h <= 0:
                     layer.image = Image.new("RGBA", (1, 1), (0, 0, 0, 0))
+                    layer.mask = None
                 else:
                     i_left = max(0, crop_x)
                     i_top = max(0, crop_y)
@@ -226,6 +299,20 @@ class ImageDocument:
                     new_img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
                     new_img.paste(cropped, (max(0, -crop_x), max(0, -crop_y)))
                     layer.image = new_img
+                    # Кропнуть маску аналогично изображению
+                    if getattr(layer, "mask", None) is not None:
+                        lm = layer.mask
+                        if crop_x >= lm.width or crop_y >= lm.height or crop_x + crop_w <= 0 or crop_y + crop_h <= 0:
+                            layer.mask = Image.new("L", (w, h), 0)
+                        else:
+                            li_left = max(0, crop_x)
+                            li_top = max(0, crop_y)
+                            li_right = min(lm.width, crop_x + crop_w)
+                            li_bottom = min(lm.height, crop_y + crop_h)
+                            lcropped = lm.crop((li_left, li_top, li_right, li_bottom))
+                            new_mask = Image.new("L", (w, h), 0)
+                            new_mask.paste(lcropped, (max(0, -crop_x), max(0, -crop_y)))
+                            layer.mask = new_mask
                 layer.x = 0
                 layer.y = 0
         self.width = w
@@ -438,3 +525,77 @@ class ImageDocument:
             obj = VectorObject(kind="path", path=path, name=f"контур {len(target.vector_objects)+1}")
             target.vector_objects.append(obj)
         return target
+
+from PIL import Image as _Image
+
+
+def _combine_alpha(base_a, layer_a):
+    import numpy as np
+    ba = np.asarray(base_a, dtype=np.float32) / 255.0
+    la = np.asarray(layer_a, dtype=np.float32) / 255.0
+    out = la + ba * (1.0 - la)
+    return _Image.fromarray((out * 255.0).clip(0, 255).astype("uint8"), mode="L")
+
+
+def _composite_blend(base, img, blend):
+    """Композитировать img (RGBA) поверх base (RGBA) с учётом blend mode."""
+    if img is None:
+        return base
+    if img.size != base.size:
+        img = img.resize(base.size)
+    blend = (blend or "normal").lower()
+    if blend == "normal":
+        base = base.copy()
+        base.alpha_composite(img)
+        return base
+    from PIL import Image, ImageChops
+    import numpy as np
+
+    ba = base.getchannel("A")
+    la = img.getchannel("A")
+    base_rgb = base.convert("RGB")
+    layer_rgb = img.convert("RGB")
+
+    if blend == "multiply":
+        blended_rgb = ImageChops.multiply(base_rgb, layer_rgb)
+    elif blend == "screen":
+        blended_rgb = ImageChops.screen(base_rgb, layer_rgb)
+    elif blend == "overlay":
+        blended_rgb = ImageChops.overlay(base_rgb, layer_rgb)
+    elif blend == "darken":
+        blended_rgb = ImageChops.darker(base_rgb, layer_rgb)
+    elif blend == "lighten":
+        blended_rgb = ImageChops.lighter(base_rgb, layer_rgb)
+    elif blend == "hard_light":
+        blended_rgb = ImageChops.hard_light(base_rgb, layer_rgb)
+    elif blend == "soft_light":
+        blended_rgb = ImageChops.soft_light(base_rgb, layer_rgb)
+    elif blend == "difference":
+        blended_rgb = ImageChops.difference(base_rgb, layer_rgb)
+    elif blend == "exclusion":
+        b = np.asarray(base_rgb, dtype=np.float32) / 255.0
+        l = np.asarray(layer_rgb, dtype=np.float32) / 255.0
+        out = b + l - 2.0 * b * l
+        blended_rgb = Image.fromarray((out * 255.0).clip(0, 255).astype("uint8"), mode="RGB")
+    elif blend == "color_dodge":
+        b = np.asarray(base_rgb, dtype=np.float32) / 255.0
+        l = np.asarray(layer_rgb, dtype=np.float32) / 255.0
+        denom = np.clip(1.0 - l, 1e-6, 1.0)
+        out = np.clip(b / denom, 0.0, 1.0)
+        blended_rgb = Image.fromarray((out * 255.0).clip(0, 255).astype("uint8"), mode="RGB")
+    elif blend == "color_burn":
+        b = np.asarray(base_rgb, dtype=np.float32) / 255.0
+        l = np.asarray(layer_rgb, dtype=np.float32) / 255.0
+        denom = np.clip(l, 1e-6, 1.0)
+        out = np.clip(1.0 - (1.0 - b) / denom, 0.0, 1.0)
+        blended_rgb = Image.fromarray((out * 255.0).clip(0, 255).astype("uint8"), mode="RGB")
+    else:
+        base = base.copy()
+        base.alpha_composite(img)
+        return base
+
+    out_rgb = Image.composite(blended_rgb, base_rgb, la)
+    out_alpha = _combine_alpha(ba, la)
+    out = out_rgb.convert("RGBA")
+    out.putalpha(out_alpha)
+    return out
