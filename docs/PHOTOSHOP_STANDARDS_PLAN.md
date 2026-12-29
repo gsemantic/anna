@@ -167,7 +167,7 @@
 - ✅ Phase 7b (часть) — растровая layer mask: поле mask/mask_visible в Layer, применение в flattened(), кроп/дубликат/copy, сериализация в .anna, история (snapshots_equal), UI (кнопки add/remove/toggle, иконка в списке, контекстное меню, меню Слои); тесты test_layer_mask.py (10).
 - ✅ Phase 7b (продолжение) — дополнительные blend modes (darken/lighten/color_dodge/color_burn/hard_light/soft_light/difference/exclusion) в _composite_blend + UI; clipping mask (поле clipped, применение в flattened(), сериализация, история, UI toggle); тесты blend/mask проходят.
 - ✅ Phase 8 (частично) — движок `anna/images/filters.py` + меню «Фильтры» в main_window (blur/sharpen/edge_enhance/emboss/contour/smooth/noise, яркость/контраст/насыщенность); **adjustment layers** (kind="adjustment", поля adjustment_type/params, композитинг в flattened(), UI «+ Корр.», apply_filter_to_active обновляет параметры). Не сделаны: filter gallery, smart filters, adjustment layers UI-редактор.
-- ✅ Phase 9 (частично) — **Navigator panel** (`navigator_panel.py`, dock). Не сделаны: rotate view, screen modes (3 режима PS), workspaces.
+- ✅ Phase 9 (частично) — **Navigator panel** (`navigator_panel.py`, dock). **Rotate view** (canvas._view_rotation + slider в навигаторе + меню Вид), **screen modes (F)**, **workspaces** (сохранить/загрузить раскладку) реализованы.
 - ⏳ Phase 10 — не начато (регрессионные smoke-тесты набора; точечные тесты blend/mask/canvas_tools есть).
 
 ### Phase 0 — Аудит и инфраструктура (1–2 дня)

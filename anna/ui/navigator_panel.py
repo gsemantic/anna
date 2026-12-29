@@ -30,6 +30,13 @@ class NavigatorPanel(QWidget):
         self._slider.valueChanged.connect(self._on_zoom)
         row.addWidget(self._slider)
         lay.addLayout(row)
+        row2 = QHBoxLayout()
+        row2.addWidget(QLabel("Поворот"))
+        self._rot_slider = QSlider(Qt.Horizontal)
+        self._rot_slider.setRange(-180, 180)
+        self._rot_slider.valueChanged.connect(self._on_rotate)
+        row2.addWidget(self._rot_slider)
+        lay.addLayout(row2)
 
     def set_canvas(self, canvas) -> None:
         self._canvas = canvas
@@ -104,3 +111,9 @@ class NavigatorPanel(QWidget):
     def _on_zoom(self, v) -> None:
         if self._canvas is not None:
             self._canvas.set_zoom(v / 100.0)
+
+    def _on_rotate(self, v) -> None:
+        if self._canvas is not None and hasattr(self._canvas, "set_view_rotation"):
+            self._canvas.set_view_rotation(float(v))
+            self._canvas.refresh()
+            self._canvas.update()

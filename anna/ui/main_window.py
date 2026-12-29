@@ -501,6 +501,9 @@ class MainWindow(QMainWindow):
         prof_menu = mb.addMenu("Про&фили")
         prof_menu.addAction("Сохранить профиль...", self._save_profile)
         prof_menu.addAction("Загрузить профиль...", self._load_profile)
+        prof_menu.addSeparator()
+        prof_menu.addAction("Сохранить рабочую область...", self._save_workspace)
+        prof_menu.addAction("Загрузить рабочую область...", self._load_workspace)
 
         # --- Вид ---
         view_menu = mb.addMenu("&Вид")
@@ -540,6 +543,14 @@ class MainWindow(QMainWindow):
         act_sm = QAction("Режим экрана (F)", self)
         act_sm.triggered.connect(self.cycle_screen_mode)
         view_menu.addAction(act_sm)
+
+        # Поворот вида (Rotate View)
+        view_menu.addSeparator()
+        rv_menu = view_menu.addMenu("Поворот вида")
+        rv_menu.addAction("Влево 90°", lambda: self._rotate_view(-90))
+        rv_menu.addAction("Вправо 90°", lambda: self._rotate_view(90))
+        rv_menu.addAction("Сбросить", self._reset_view_rotation)
+        rv_menu.addAction("Произвольный...", self._rotate_view_custom)
 
         # Активный инструмент (делегируется активному холсту)
         tool_submenu = view_menu.addMenu("Активный инструмент")
@@ -782,7 +793,34 @@ class MainWindow(QMainWindow):
             canvas.refresh()
             canvas.update()
 
-    def _filter_saturation(self):
+    def _rotate_view(self, delta: float) -> None:
+        canvas = self._active_canvas()
+        if canvas is not None and hasattr(canvas, "rotate_view"):
+            canvas.rotate_view(delta)
+            canvas.refresh()
+            canvas.update()
+
+    def _reset_view_rotation(self) -> None:
+        canvas = self._active_canvas()
+        if canvas is not None and hasattr(canvas, "reset_view_rotation"):
+            canvas.reset_view_rotation()
+            canvas.refresh()
+            canvas.update()
+
+    def _rotate_view_custom(self) -> None:
+        canvas = self._active_canvas()
+        if canvas is None:
+            return
+        from PySide6.QtWidgets import QInputDialog
+        val, ok = QInputDialog.getDouble(self, "Поворот вида", "Угол (градусы):", getattr(canvas, "_view_rotation", 0.0), -360.0, 360.0, 1)
+        if not ok:
+            return
+        if hasattr(canvas, "set_view_rotation"):
+            canvas.set_view_rotation(val)
+            canvas.refresh()
+            canvas.update()
+
+    def _filter_saturation(self) -> None:
         canvas = self._active_canvas()
         if canvas is None:
             return
@@ -1840,6 +1878,47 @@ class MainWindow(QMainWindow):
         self.profiles.save(name, data)
         ui_event("profile.saved", name=name)
         self.statusBar().showMessage(f"Профиль {name} сохранён", 3000)
+
+    def _save_workspace(self) -> None:
+        name, ok = QInputDialog.getText(self, "Рабочая область", "Имя:")
+        if not ok or not name:
+            return
+        import json
+        from pathlib import Path
+        d = Path.home() / ".config" / "anna" / "workspaces"
+        d.mkdir(parents=True, exist_ok=True)
+        canvas = self._active_canvas()
+        state = {
+            "windows": self.docks.save_state(),
+            "screen_mode": getattr(self, "_screen_mode", 0),
+            "view_rotation": getattr(canvas, "_view_rotation", 0.0) if canvas is not None else 0.0,
+        }
+        (d / (name + ".json")).write_text(json.dumps(state, indent=2), encoding="utf-8")
+        self.statusBar().showMessage("Рабочая область %s сохранена" % name, 3000)
+
+    def _load_workspace(self) -> None:
+        import json
+        from pathlib import Path
+        d = Path.home() / ".config" / "anna" / "workspaces"
+        names = [p.stem for p in d.glob("*.json")] if d.exists() else []
+        if not names:
+            self.statusBar().showMessage("Нет сохранённых рабочих областей", 3000)
+            return
+        name, ok = QInputDialog.getItem(self, "Рабочая область", "Выберите:", names, 0, False)
+        if not ok:
+            return
+        try:
+            state = json.loads((d / (name + ".json")).read_text(encoding="utf-8"))
+        except Exception:
+            self.statusBar().showMessage("Не удалось загрузить", 3000)
+            return
+        self.docks.load_state(state.get("windows", {}))
+        canvas = self._active_canvas()
+        if canvas is not None and "view_rotation" in state and hasattr(canvas, "set_view_rotation"):
+            canvas.set_view_rotation(state["view_rotation"])
+            canvas.refresh()
+            canvas.update()
+        self.statusBar().showMessage("Рабочая область %s загружена" % name, 3000)
 
     def _load_profile(self) -> None:
         ui_event("ui.menu", action="Profile.Load")

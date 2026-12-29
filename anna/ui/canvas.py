@@ -147,6 +147,8 @@ class Canvas(QWidget):
         self._zoom = 1.0
         # Смещение изображения внутри виджета (для панорамирования).
         self._pan_offset = QPoint(0, 0)
+        # Поворот вида (в градусах), как в Photoshop (Rotate View).
+        self._view_rotation = 0.0
         self._init_tools()
         # Колбэк для дополнения контекстного меню (слоевые операции и т.п.)
         self.context_menu_builder = None
@@ -505,6 +507,13 @@ class Canvas(QWidget):
         painter = QPainter(self)
         # Фон (рабочая область)
         painter.fillRect(self.rect(), QColor(60, 60, 60))
+        vr = getattr(self, "_view_rotation", 0.0)
+        if vr:
+            cx = self.width() / 2.0
+            cy = self.height() / 2.0
+            painter.translate(cx, cy)
+            painter.rotate(vr)
+            painter.translate(-cx, -cy)
         ox = self._pan_offset.x()
         oy = self._pan_offset.y()
         # Если тащим слой — рисуем базу (все слои без перемещаемого) + слой поверх
@@ -775,6 +784,16 @@ class Canvas(QWidget):
     def set_zoom(self, z: float) -> None:
         self._zoom = max(0.1, min(8.0, z))
         self._pan_offset = QPoint(0, 0)
+
+    def set_view_rotation(self, deg: float) -> None:
+        self._view_rotation = float(deg) % 360.0
+        self.update()
+
+    def rotate_view(self, delta: float) -> None:
+        self.set_view_rotation(self._view_rotation + delta)
+
+    def reset_view_rotation(self) -> None:
+        self.set_view_rotation(0.0)
         self.refresh()
         self.viewChanged.emit()
 
@@ -840,7 +859,17 @@ class Canvas(QWidget):
         ui_event("canvas.tool", tool=tool, zoom=self._zoom)
 
     def _to_image_pos(self, pos: QPoint) -> QPoint:
-        """Координаты клика -> координаты изображения (с учётом масштаба и смещения)."""
+        """Координаты клика -> координаты изображения (с учётом масштаба, смещения и поворота вида)."""
+        if getattr(self, "_view_rotation", 0.0):
+            import math
+            cx = self.width() / 2.0
+            cy = self.height() / 2.0
+            a = math.radians(-self._view_rotation)
+            dx = pos.x() - cx
+            dy = pos.y() - cy
+            rx = dx * math.cos(a) - dy * math.sin(a)
+            ry = dx * math.sin(a) + dy * math.cos(a)
+            pos = QPoint(int(rx + cx), int(ry + cy))
         img_x = int((pos.x() - self._pan_offset.x()) / self._zoom) if self._zoom > 0 else 0
         img_y = int((pos.y() - self._pan_offset.y()) / self._zoom) if self._zoom > 0 else 0
         return QPoint(img_x, img_y)
