@@ -1,6 +1,7 @@
 """Тесты инструментов Canvas (Qt, offscreen): bucket, gradient, pen, shape, magic wand."""
 
 import os
+import random
 import sys
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -184,3 +185,83 @@ def test_history_skips_noop_changes(app):
     canvas._begin_history("Ничего")
     canvas._commit_history()
     assert canvas.document.history.entries == []
+
+
+def _fill_layer(canvas, color):
+    layer = canvas.document.layers[canvas.document.active]
+    layer.image = Image.new(
+        "RGBA", (canvas.document.width, canvas.document.height), color
+    )
+    return layer
+
+
+def _noise_layer(canvas, seed=42):
+    rng = random.Random(seed)
+    layer = _fill_layer(canvas, (128, 128, 128, 255))
+    img = layer.image
+    for x in range(img.width):
+        for y in range(img.height):
+            v = rng.randrange(96, 160)
+            img.putpixel((x, y), (v, v, v, 255))
+    return layer
+
+
+def test_sharpen_applies_to_noise(app):
+    canvas = make_canvas(app)
+    layer = _noise_layer(canvas)
+    canvas.set_tool("sharpen")
+    canvas.brush_size = 10
+    tool = canvas._tools["sharpen"]
+    px_before = layer.image.getpixel((15, 10))
+    tool._apply(QPoint(15, 10))
+    px_after = canvas.document.layers[canvas.document.active].image.getpixel((15, 10))
+    assert px_after != px_before
+
+
+def test_dodge_lightens_gray(app):
+    canvas = make_canvas(app)
+    layer = _fill_layer(canvas, (128, 128, 128, 255))
+    canvas.set_tool("dodge")
+    canvas.brush_size = 10
+    tool = canvas._tools["dodge"]
+    tool._apply_dab(QPoint(20, 15))
+    px = canvas.document.layers[canvas.document.active].image.getpixel((20, 15))
+    assert px[0] > 128
+
+
+def test_burn_darkens_gray(app):
+    canvas = make_canvas(app)
+    layer = _fill_layer(canvas, (128, 128, 128, 255))
+    canvas.set_tool("burn")
+    canvas.brush_size = 10
+    tool = canvas._tools["burn"]
+    tool._apply_dab(QPoint(20, 15))
+    px = canvas.document.layers[canvas.document.active].image.getpixel((20, 15))
+    assert px[0] < 128
+
+
+def test_sponge_changes_pixel(app):
+    canvas = make_canvas(app)
+    layer = _fill_layer(canvas, (200, 100, 50, 255))
+    canvas.set_tool("sponge")
+    canvas.brush_size = 10
+    tool = canvas._tools["sponge"]
+    px_before = layer.image.getpixel((20, 15))
+    tool._apply_dab(QPoint(20, 15))
+    px_after = canvas.document.layers[canvas.document.active].image.getpixel((20, 15))
+    assert px_after[:3] != px_before[:3]
+
+
+def test_contour_creates_vector_layer(app):
+    canvas = make_canvas(app)
+    canvas.set_tool("contour")
+    tool = canvas._tools["contour"]
+    tool._nodes = [QPoint(5, 5), QPoint(25, 5), QPoint(25, 20), QPoint(5, 20)]
+    tool._closed = True
+    tool._finish()
+    layer = canvas.document.layers[canvas.document.active]
+    assert layer.is_vector
+    assert len(layer.vector_objects) >= 1
+    obj = layer.vector_objects[0]
+    assert obj.closed
+    assert len(obj.nodes) == 5  # 4 узла + замыкание первым
