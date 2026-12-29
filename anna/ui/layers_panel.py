@@ -4,11 +4,18 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFormLayout,
     QHBoxLayout,
+    QLabel,
     QListWidget,
     QListWidgetItem,
     QMenu,
     QPushButton,
+    QSlider,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -45,12 +52,15 @@ class LayersPanel(QWidget):
         add.clicked.connect(self.add_layer)
         add_vec = QPushButton("+ Вектор")
         add_vec.clicked.connect(self.add_vector_layer)
+        add_adj = QPushButton("+ Корр.")
+        add_adj.clicked.connect(self.add_adjustment_layer)
         dele = QPushButton("− Удалить")
         dele.clicked.connect(self.remove_layer)
         vis = QPushButton("◉ Видимость")
         vis.clicked.connect(self.toggle_visible)
         row1.addWidget(add)
         row1.addWidget(add_vec)
+        row1.addWidget(add_adj)
         row1.addWidget(dele)
         row1.addWidget(vis)
 
@@ -94,6 +104,36 @@ class LayersPanel(QWidget):
         self.spin_y.valueChanged.connect(self._on_pos_changed)
         row5.addWidget(self.spin_y)
 
+        # Прозрачность и режим наложения активного слоя
+        row6 = QHBoxLayout()
+        row6.addWidget(QLabel("Opacity:"))
+        self.slider_opacity = QSlider(Qt.Horizontal)
+        self.slider_opacity.setRange(0, 100)
+        self.slider_opacity.valueChanged.connect(self._on_opacity_changed)
+        row6.addWidget(self.slider_opacity, 1)
+        self.lbl_opacity = QLabel("100%")
+        self.lbl_opacity.setMinimumWidth(40)
+        row6.addWidget(self.lbl_opacity)
+
+        row7 = QHBoxLayout()
+        row7.addWidget(QLabel("Blend:"))
+        self.combo_blend = QComboBox()
+        self.combo_blend.addItems(["normal", "multiply", "screen", "overlay", "darken", "lighten", "color_dodge", "color_burn", "hard_light", "soft_light", "difference", "exclusion"])
+        self.combo_blend.currentTextChanged.connect(self._on_blend_changed)
+        row7.addWidget(self.combo_blend, 1)
+
+        row8 = QHBoxLayout()
+        self.btn_mask = QPushButton("☰ Маска")
+        self.btn_mask.clicked.connect(self.add_mask)
+        self.btn_mask_remove = QPushButton("× Снять маску")
+        self.btn_mask_remove.clicked.connect(self.remove_mask)
+        self.chk_mask_visible = QPushButton("👁 Маска")
+        self.chk_mask_visible.setCheckable(True)
+        self.chk_mask_visible.clicked.connect(self.toggle_mask_visible)
+        row8.addWidget(self.btn_mask)
+        row8.addWidget(self.btn_mask_remove)
+        row8.addWidget(self.chk_mask_visible)
+
         # Контейнер для операций (сворачиваемый)
         self.ops_widget = QWidget()
         ops_lay = QVBoxLayout(self.ops_widget)
@@ -104,6 +144,9 @@ class LayersPanel(QWidget):
         ops_lay.addLayout(row3)
         ops_lay.addLayout(row4)
         ops_lay.addLayout(row5)
+        ops_lay.addLayout(row6)
+        ops_lay.addLayout(row7)
+        ops_lay.addLayout(row8)
 
         # Кнопка сворачивания операций
         self.toggle_ops_btn = QPushButton("▾ Операции")
@@ -178,7 +221,10 @@ class LayersPanel(QWidget):
                 layer = doc.layers[i]
                 mark = "◉ " if layer.visible else "○ "
                 kind = " (вектор)" if getattr(layer, "kind", "raster") == "vector" else ""
-                item = QListWidgetItem(f"{mark}{layer.name}{kind}")
+                if getattr(layer, "kind", "raster") == "adjustment":
+                    kind = " (корр.)"
+                mask_mark = " ☰" if getattr(layer, "mask", None) is not None else ""
+                item = QListWidgetItem(f"{mark}{layer.name}{kind}{mask_mark}")
                 item.setData(Qt.UserRole, i)
                 self.list.addItem(item)
             row = len(doc.layers) - 1 - doc.active
@@ -229,6 +275,31 @@ class LayersPanel(QWidget):
         layer.y = self.spin_y.value()
         self._changed()
 
+    def _on_opacity_changed(self, value: int) -> None:
+        if self._updating:
+            return
+        doc = self._doc
+        layer = self._selected_layer(doc)
+        if layer is None:
+            return
+        before = self._snapshot(doc)
+        layer.opacity = max(0.0, min(1.0, value / 100.0))
+        self.lbl_opacity.setText(str(value) + "%")
+        self._changed()
+        self._history(doc, "Прозрачность слоя", before)
+
+    def _on_blend_changed(self, text: str) -> None:
+        if self._updating:
+            return
+        doc = self._doc
+        layer = self._selected_layer(doc)
+        if layer is None:
+            return
+        before = self._snapshot(doc)
+        layer.blend = str(text or "normal")
+        self._changed()
+        self._history(doc, "Режим наложения", before)
+
     def _update_spin_from_layer(self) -> None:
         """Установить значения спин-боксов из позиции активного слоя."""
         doc = self._doc
@@ -236,10 +307,22 @@ class LayersPanel(QWidget):
         enabled = layer is not None
         self.spin_x.setEnabled(enabled)
         self.spin_y.setEnabled(enabled)
+        self.slider_opacity.setEnabled(enabled)
+        self.combo_blend.setEnabled(enabled)
+        self.btn_mask.setEnabled(enabled and getattr(layer, 'kind', 'raster') == 'raster')
+        self.btn_mask_remove.setEnabled(enabled and getattr(layer, 'mask', None) is not None)
+        self.chk_mask_visible.setEnabled(enabled and getattr(layer, 'mask', None) is not None)
+        if enabled:
+            self.chk_mask_visible.setChecked(getattr(layer, 'mask_visible', True))
         self._updating = True
         if enabled:
             self.spin_x.setValue(layer.x)
             self.spin_y.setValue(layer.y)
+            self.slider_opacity.setValue(int(round(layer.opacity * 100)))
+            self.lbl_opacity.setText(str(int(round(layer.opacity * 100))) + "%")
+            idx = self.combo_blend.findText(getattr(layer, "blend", "normal"))
+            if idx >= 0:
+                self.combo_blend.setCurrentIndex(idx)
         self._updating = False
 
     def _toggle_operations(self) -> None:
@@ -265,6 +348,12 @@ class LayersPanel(QWidget):
         menu.addAction("▼ Переместить ниже", lambda: self.move_layer(-1))
         menu.addSeparator()
         menu.addAction("◉ Показать/скрыть", self.toggle_visible)
+        menu.addSeparator()
+        menu.addAction("☰ Маска слоя", self.add_mask)
+        menu.addAction("× Снять маску", self.remove_mask)
+        menu.addAction("👁 Видимость маски", self.toggle_mask_visible)
+        menu.addAction("📎 Clipping mask", self.toggle_clipping)
+        menu.addSeparator()
         menu.addAction("Слить видимые", self.merge_visible)
         menu.addAction("Слить все", self.merge_all)
         menu.addSeparator()
@@ -295,6 +384,23 @@ class LayersPanel(QWidget):
         self._history(doc, "Новый векторный слой", before)
         ui_event("layers.vector_added", count=len(doc.layers))
 
+    def add_adjustment_layer(self) -> None:
+        doc = self._doc
+        if not doc:
+            return
+        before = self._snapshot(doc)
+        layer = Layer(
+            f"Коррекция {len(doc.layers) + 1}",
+            None,
+            "adjustment",
+            adjustment_type="brightness_contrast",
+            adjustment_params={"brightness": 1.0, "contrast": 1.0, "saturation": 1.0},
+        )
+        doc.add_layer(layer)
+        self._changed()
+        self._history(doc, "Новый корректирующий слой", before)
+        ui_event("layers.adjustment_added", count=len(doc.layers))
+
     def remove_layer(self) -> None:
         doc = self._doc
         if not doc or len(doc.layers) <= 1:
@@ -310,6 +416,95 @@ class LayersPanel(QWidget):
         self._changed()
         self._history(doc, "Удалить слой", before)
         ui_event("layers.removed", count=len(doc.layers), removed_idx=idx, win=getattr(doc, "path", "") or "doc")
+
+    def add_mask(self) -> None:
+        doc = self._doc
+        if not doc:
+            return
+        layer = self._selected_layer(doc)
+        if layer is None or getattr(layer, 'kind', 'raster') != 'raster':
+            return
+        from PIL import Image
+
+        before = self._snapshot(doc)
+        if getattr(layer, 'mask', None) is None:
+            layer.mask = Image.new('L', (doc.width, doc.height), 255)
+            layer.mask_visible = True
+        self._changed()
+        self._history(doc, 'Маска слоя', before)
+        ui_event('layers.mask_added', layer=layer.name)
+
+    def remove_mask(self) -> None:
+        doc = self._doc
+        layer = self._selected_layer(doc)
+        if layer is None:
+            return
+        before = self._snapshot(doc)
+        layer.mask = None
+        self._changed()
+        self._history(doc, 'Снять маску', before)
+        ui_event('layers.mask_removed', layer=layer.name)
+
+    def toggle_mask_visible(self) -> None:
+        doc = self._doc
+        layer = self._selected_layer(doc)
+        if layer is None or getattr(layer, 'mask', None) is None:
+            return
+        before = self._snapshot(doc)
+        layer.mask_visible = not getattr(layer, 'mask_visible', True)
+        self._changed()
+        self._history(doc, 'Видимость маски', before)
+        ui_event('layers.mask_visible_toggled', layer=layer.name, visible=layer.mask_visible)
+
+    def add_mask(self) -> None:
+        doc = self._doc
+        if not doc:
+            return
+        layer = self._selected_layer(doc)
+        if layer is None or getattr(layer, "kind", "raster") != "raster":
+            return
+        from PIL import Image
+
+        before = self._snapshot(doc)
+        if getattr(layer, "mask", None) is None:
+            layer.mask = Image.new("L", (doc.width, doc.height), 255)
+            layer.mask_visible = True
+        self._changed()
+        self._history(doc, "Маска слоя", before)
+        ui_event("layers.mask_added", layer=layer.name)
+
+    def remove_mask(self) -> None:
+        doc = self._doc
+        layer = self._selected_layer(doc)
+        if layer is None:
+            return
+        before = self._snapshot(doc)
+        layer.mask = None
+        self._changed()
+        self._history(doc, "Снять маску", before)
+        ui_event("layers.mask_removed", layer=layer.name)
+
+    def toggle_mask_visible(self) -> None:
+        doc = self._doc
+        layer = self._selected_layer(doc)
+        if layer is None or getattr(layer, "mask", None) is None:
+            return
+        before = self._snapshot(doc)
+        layer.mask_visible = not getattr(layer, "mask_visible", True)
+        self._changed()
+        self._history(doc, "Видимость маски", before)
+        ui_event("layers.mask_visible_toggled", layer=layer.name, visible=layer.mask_visible)
+
+    def toggle_clipping(self) -> None:
+        doc = self._doc
+        layer = self._selected_layer(doc)
+        if layer is None:
+            return
+        before = self._snapshot(doc)
+        layer.clipped = not getattr(layer, "clipped", False)
+        self._changed()
+        self._history(doc, "Clipping mask", before)
+        ui_event("layers.clipping_toggled", layer=layer.name, clipped=layer.clipped)
 
     def toggle_visible(self) -> None:
         doc = self._doc

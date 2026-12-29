@@ -60,6 +60,7 @@ from .history_panel import HistoryPanel
 from .save_dialog import SaveOptionsDialog, ask_save_target
 from .themes import get_theme, theme_names, register_theme, Theme
 from .tools_panel import ToolsPanel
+from .options_bar import OptionsBar
 
 log = logging.getLogger(__name__)
 
@@ -173,7 +174,15 @@ class MainWindow(QMainWindow):
         self.focus_tracker.on_focus_changed = self._on_tracker_focus_changed
 
         self.workspace = _Workspace(self)
-        self.setCentralWidget(self.workspace)
+        # Контейнер: options bar сверху + рабочая область ниже.
+        self._central = QWidget()
+        self._central_layout = QVBoxLayout(self._central)
+        self._central_layout.setContentsMargins(0, 0, 0, 0)
+        self._central_layout.setSpacing(0)
+        self.options_bar = OptionsBar(self)
+        self._central_layout.addWidget(self.options_bar)
+        self._central_layout.addWidget(self.workspace, 1)
+        self.setCentralWidget(self._central)
 
         self.docks = DockManager(self.workspace, self.settings)
 
@@ -183,6 +192,7 @@ class MainWindow(QMainWindow):
         # вызывается tools.set_canvas(win.canvas).
         self.tools = ToolsPanel(self.canvas)
         self.tools.show()
+        self.options_bar.set_canvas(self.canvas)
         self.layers = LayersPanel()
         self.history = HistoryPanel()
         self.history.canvas_provider = lambda: self._active_canvas()
@@ -232,6 +242,9 @@ class MainWindow(QMainWindow):
         self.docks.add("layers", "Слои", self.layers)
         self.docks.add("history", "История", self.history)
         self.docks.add("ai", "AI", self.ai)
+        from .navigator_panel import NavigatorPanel
+        self.navigator = NavigatorPanel()
+        self.docks.add("navigator", "Навигатор", self.navigator)
 
     def _connect_docks(self) -> None:
         for win in self.docks.windows.values():
@@ -319,6 +332,23 @@ class MainWindow(QMainWindow):
         self._sync_fullscreen_action()
         ui_event("ui.fullscreen", entering=entering)
 
+    def cycle_screen_mode(self) -> None:
+        self._screen_mode = (getattr(self, "_screen_mode", 0) + 1) % 3
+        mode = self._screen_mode
+        if mode == 0:
+            self.showNormal()
+            self.menuBar().setVisible(True)
+            self.statusBar().setVisible(True)
+        elif mode == 1:
+            self.showFullScreen()
+            self.menuBar().setVisible(True)
+            self.statusBar().setVisible(True)
+        else:
+            self.showFullScreen()
+            self.menuBar().setVisible(False)
+            self.statusBar().setVisible(False)
+        ui_event("ui.screen_mode", mode=mode)
+
     def _sync_fullscreen_action(self) -> None:
         """Обновить галочку пункта меню для полноэкранного режима."""
         act = getattr(self, "_fullscreen_action", None)
@@ -391,6 +421,17 @@ class MainWindow(QMainWindow):
         edit_menu.addAction("Выделить всё", self._selection_all, "Ctrl+A")
         edit_menu.addAction("Очистить выделение", self._selection_clear)
         edit_menu.addAction("Инвертировать выделение", self._selection_invert, "Ctrl+I")
+        edit_menu.addAction("Быстрая маска (Q)", self._selection_quick_mask)
+        sel_menu = edit_menu.addMenu("Сохранить/загрузить выделение")
+        sel_menu.addAction("Сохранить...", self._selection_save)
+        sel_menu.addAction("Загрузить...", self._selection_load)
+        mod_menu = edit_menu.addMenu("Изменить выделение")
+        mod_menu.addAction("Расширить...", self._selection_expand)
+        mod_menu.addAction("Сжать...", self._selection_contract)
+        mod_menu.addAction("Рамка...", self._selection_border)
+        mod_menu.addAction("Растушевать...", self._selection_feather)
+        edit_menu.addSeparator()
+        edit_menu.addAction("Найти/заменить в тексте...", self._text_find_replace)
         edit_menu.addSeparator()
         # Векторные операции — делегируются активному окну документа
         edit_menu.addAction("Новый векторный слой", self._iw_add_vector_layer)
@@ -399,6 +440,28 @@ class MainWindow(QMainWindow):
         edit_menu.addAction("Вектор → выделение", self._iw_vector_to_selection)
         edit_menu.addAction("Выделение → вектор", self._iw_selection_to_vector)
         self._sync_history_actions()
+
+        # --- Текст ---
+        text_menu = mb.addMenu("&Текст")
+        text_menu.addAction("Новый текстовый слой", self._text_new_layer, "Ctrl+Shift+T")
+        text_menu.addSeparator()
+        text_menu.addAction("Форматирование...", self._text_format, "Ctrl+Shift+F")
+        text_menu.addAction("Шрифт...", self._text_font)
+        # Выравнивание
+        align_menu = text_menu.addMenu("Выравнивание")
+        align_menu.addAction("По левому краю", lambda: self._text_align("left"))
+        align_menu.addAction("По центру", lambda: self._text_align("center"))
+        align_menu.addAction("По правому краю", lambda: self._text_align("right"))
+        align_menu.addAction("По ширине", lambda: self._text_align("justify"))
+        # Направление
+        dir_menu = text_menu.addMenu("Направление")
+        dir_menu.addAction("Горизонтальный", lambda: self._text_vertical(False))
+        dir_menu.addAction("Вертикальный", lambda: self._text_vertical(True))
+        text_menu.addSeparator()
+        text_menu.addAction("Текст по контуру", self._text_attach_path)
+        text_menu.addAction("Искажение...", self._text_warp)
+        text_menu.addSeparator()
+        text_menu.addAction("Растеризовать", self._text_rasterize)
 
         # --- Слои ---
         layers_menu = mb.addMenu("С&лои")
@@ -412,10 +475,25 @@ class MainWindow(QMainWindow):
         layers_menu.addAction("Переместить ниже", lambda: self.layers.move_layer(-1), "Ctrl+[")
         layers_menu.addSeparator()
         layers_menu.addAction("Показать/скрыть слой", self.layers.toggle_visible, "Ctrl+,")
+        layers_menu.addSeparator()
+        layers_menu.addAction("Маска слоя", self.layers.add_mask)
+        layers_menu.addAction("Снять маску", self.layers.remove_mask)
+        layers_menu.addAction("Видимость маски", self.layers.toggle_mask_visible)
         layers_menu.addAction("Слить видимые", self.layers.merge_visible, "Ctrl+Shift+E")
         layers_menu.addAction("Слить все", self.layers.merge_all, "Ctrl+Shift+M")
         layers_menu.addSeparator()
         layers_menu.addAction("Удалить слой", self.layers.remove_layer)
+
+        # --- Фильтры ---
+        filter_menu = mb.addMenu("Фильтр&ы")
+        for name, label in (("blur", "Размытие"), ("sharpen", "Резкость"),
+                            ("edge_enhance", "Усиление краёв"), ("emboss", "Тиснение"),
+                            ("contour", "Контур"), ("smooth", "Сглаживание"),
+                            ("noise", "Шум")):
+            filter_menu.addAction(label, lambda n=name: self._filter_apply(n))
+        filter_menu.addSeparator()
+        filter_menu.addAction("Яркость/контраст...", self._filter_brightness_contrast)
+        filter_menu.addAction("Насыщенность...", self._filter_saturation)
 
         # --- Профили ---
         prof_menu = mb.addMenu("Про&фили")
@@ -452,6 +530,14 @@ class MainWindow(QMainWindow):
         self._fs_shortcut.activated.connect(self.toggle_fullscreen)
         from .zoom_utils import install_zoom_shortcuts
         install_zoom_shortcuts(self, self._zoom_in, self._zoom_out)
+        # Screen modes: standard -> fullscreen with menu -> fullscreen
+        self._screen_mode = 0  # 0 standard, 1 fullscreen+menu, 2 fullscreen
+        self._screen_mode_shortcut = QShortcut(QKeySequence(Qt.Key_F), self)
+        self._screen_mode_shortcut.activated.connect(self.cycle_screen_mode)
+        view_menu.addSeparator()
+        act_sm = QAction("Режим экрана (F)", self)
+        act_sm.triggered.connect(self.cycle_screen_mode)
+        view_menu.addAction(act_sm)
 
         # Активный инструмент (делегируется активному холсту)
         tool_submenu = view_menu.addMenu("Активный инструмент")
@@ -656,6 +742,46 @@ class MainWindow(QMainWindow):
         if win is not None and win.canvas is not None:
             win.canvas.add_vector_layer()
 
+    def _filter_apply(self, name: str):
+        canvas = self._active_canvas()
+        if canvas is None:
+            return
+        canvas._begin_history("Фильтр: %s" % name)
+        ok = canvas.apply_filter_to_active(name)
+        canvas._commit_history()
+        if ok:
+            canvas.refresh()
+
+    def _filter_brightness_contrast(self):
+        canvas = self._active_canvas()
+        if canvas is None:
+            return
+        from PySide6.QtWidgets import QInputDialog
+        val, ok = QInputDialog.getDouble(self, "Яркость/контраст", "Яркость (1.0):", 1.0, 0.1, 3.0, 2)
+        if not ok:
+            return
+        val2, ok2 = QInputDialog.getDouble(self, "Яркость/контраст", "Контраст (1.0):", 1.0, 0.1, 3.0, 2)
+        if not ok2:
+            return
+        canvas._begin_history("Коррекция: яркость/контраст")
+        canvas.apply_filter_to_active("brightness", brightness=val)
+        canvas.apply_filter_to_active("contrast", contrast=val2)
+        canvas._commit_history()
+        canvas.refresh()
+
+    def _filter_saturation(self):
+        canvas = self._active_canvas()
+        if canvas is None:
+            return
+        from PySide6.QtWidgets import QInputDialog
+        val, ok = QInputDialog.getDouble(self, "Насыщенность", "Насыщенность (1.0):", 1.0, 0.0, 3.0, 2)
+        if not ok:
+            return
+        canvas._begin_history("Коррекция: насыщенность")
+        canvas.apply_filter_to_active("saturation", saturation=val)
+        canvas._commit_history()
+        canvas.refresh()
+
     def _iw_vector_to_raster(self):
         win = self._iw()
         if win is not None and win.canvas is not None:
@@ -678,8 +804,9 @@ class MainWindow(QMainWindow):
 
     def _iw_set_tool(self, key):
         win = self._iw()
-        if win is not None and win.canvas is not None:
-            win.canvas.set_tool(key)
+        canvas = win.canvas if (win is not None and win.canvas is not None) else self.canvas
+        if canvas is not None:
+            canvas.set_tool(key)
         self._sync_tool_menu_main(key)
 
     def _sync_tool_menu_main(self, key):
@@ -891,6 +1018,165 @@ class MainWindow(QMainWindow):
         if canvas is not None:
             canvas.paste_selection()
 
+    def _text_find_replace(self) -> None:
+        from PySide6.QtWidgets import QInputDialog, QMessageBox
+        canvas = self._active_canvas()
+        if canvas is None or canvas.document is None:
+            return
+        needle, ok = QInputDialog.getText(self, "Найти", "Найти текст:")
+        if not ok or not needle:
+            return
+        hits = canvas.find_text(needle)
+        if not hits:
+            QMessageBox.information(self, "Найти", "Совпадений не найдено.")
+            return
+        repl, ok2 = QInputDialog.getText(self, "Заменить", "Заменить на (пусто = без замены):")
+        if not ok2:
+            return
+        if repl == "":
+            QMessageBox.information(self, "Найти", "Найдено совпадений: %d" % len(hits))
+            return
+        n = canvas.replace_text(needle, repl)
+        QMessageBox.information(self, "Замена", "Выполнено замен: %d" % n)
+
+    def _text_selected_obj(self):
+        canvas = self._active_canvas()
+        if canvas is None or canvas.document is None:
+            return None, None
+        li = getattr(canvas, "_selected_vector_layer_idx", -1)
+        oid = getattr(canvas, "_selected_vector_obj_id", "")
+        if not (0 <= li < len(canvas.document.layers)):
+            return canvas, None
+        layer = canvas.document.layers[li]
+        obj = next((o for o in layer.vector_objects if o.id == oid), None)
+        if obj is None or obj.kind != "text":
+            # попробуем найти любой текстовый объект на активном слое
+            for o in layer.vector_objects:
+                if o.kind == "text":
+                    obj = o
+                    canvas._selected_vector_obj_id = o.id
+                    break
+        return canvas, obj
+
+    def _text_new_layer(self) -> None:
+        canvas = self._active_canvas()
+        if canvas is None or canvas.document is None:
+            return
+        layer = canvas.document.layers[canvas.document.active]
+        if not layer.is_vector:
+            layer = canvas.document.add_vector_layer("Текст")
+            canvas.document.active = canvas.document.layers.index(layer)
+            try:
+                canvas.layers.refresh() if hasattr(canvas, "layers") else None
+            except Exception:
+                pass
+        canvas._begin_history("Текст")
+        from ..images.vector import VectorObject, VectorStyle
+        obj = VectorObject(
+            kind="text",
+            text="",
+            font_family="DejaVu Sans",
+            font_size=24.0,
+            style=VectorStyle(fill_color=(0, 0, 0, 255)),
+            geometry={"x": 0.0, "y": 0.0},
+            name="Текст",
+        )
+        # центр холста
+        obj.transform.translate(canvas.document.width / 2 - 50, canvas.document.height / 2)
+        layer.vector_objects.append(obj)
+        canvas._selected_vector_layer_idx = canvas.document.layers.index(layer)
+        canvas._selected_vector_obj_id = obj.id
+        canvas.refresh()
+        canvas._commit_history()
+        canvas.begin_text_edit(canvas.document.layers.index(layer), obj)
+
+    def _text_format(self) -> None:
+        canvas, obj = self._text_selected_obj()
+        if canvas is None or obj is None:
+            return
+        canvas._begin_history("Текст")
+        try:
+            from ..ui.text_dialog import TextFormatDialog
+            dlg = TextFormatDialog(canvas, obj)
+            if dlg.exec() == dlg.DialogCode.Accepted:
+                dlg.apply_to(obj)
+        except Exception:
+            pass
+        canvas.refresh()
+        canvas._commit_history()
+
+    def _text_font(self) -> None:
+        self._text_format()
+
+    def _text_align(self, align: str) -> None:
+        canvas, obj = self._text_selected_obj()
+        if canvas is None or obj is None:
+            return
+        canvas._begin_history("Текст")
+        obj.text_align = align
+        canvas.refresh()
+        canvas._commit_history()
+
+    def _text_vertical(self, v: bool) -> None:
+        canvas, obj = self._text_selected_obj()
+        if canvas is None or obj is None:
+            return
+        canvas._begin_history("Текст")
+        obj.text_vertical = v
+        canvas.refresh()
+        canvas._commit_history()
+
+    def _text_attach_path(self) -> None:
+        canvas, obj = self._text_selected_obj()
+        if canvas is None or obj is None:
+            return
+        li = getattr(canvas, "_selected_vector_layer_idx", -1)
+        oid = getattr(canvas, "_selected_vector_obj_id", "")
+        # найти выделенный контур
+        path_obj = None
+        if 0 <= li < len(canvas.document.layers):
+            layer = canvas.document.layers[li]
+            for o in layer.vector_objects:
+                if o.id != oid and o.kind in ("path", "rect", "ellipse", "line", "polygon"):
+                    path_obj = o
+                    break
+        if path_obj is None:
+            return
+        canvas._begin_history("Текст")
+        obj.text_path = path_obj.to_path()
+        canvas.refresh()
+        canvas._commit_history()
+
+    def _text_warp(self) -> None:
+        self._text_format()
+
+    def _text_rasterize(self) -> None:
+        canvas, obj = self._text_selected_obj()
+        if canvas is None or obj is None:
+            return
+        canvas.document.vector_to_raster(object_ids=[obj.id], keep_vector=False)
+        canvas.refresh()
+
+    def _selection_expand(self) -> None:
+        canvas = self._active_canvas()
+        if canvas is not None:
+            canvas.expand_selection(4)
+
+    def _selection_contract(self) -> None:
+        canvas = self._active_canvas()
+        if canvas is not None:
+            canvas.contract_selection(4)
+
+    def _selection_border(self) -> None:
+        canvas = self._active_canvas()
+        if canvas is not None:
+            canvas.border_selection(4)
+
+    def _selection_feather(self) -> None:
+        canvas = self._active_canvas()
+        if canvas is not None:
+            canvas.feather_selection(4)
+
     def _selection_clear(self) -> None:
         canvas = self._active_canvas()
         if canvas is not None:
@@ -900,6 +1186,33 @@ class MainWindow(QMainWindow):
         canvas = self._active_canvas()
         if canvas is not None:
             canvas.invert_selection()
+
+    def _selection_quick_mask(self) -> None:
+        canvas = self._active_canvas()
+        if canvas is not None:
+            canvas.toggle_quick_mask()
+
+    def _selection_save(self) -> None:
+        canvas = self._active_canvas()
+        if canvas is None:
+            return
+        from PySide6.QtWidgets import QInputDialog
+        name, ok = QInputDialog.getText(self, "Сохранить выделение", "Имя:")
+        if not ok or not name.strip():
+            return
+        canvas.save_selection(name.strip())
+
+    def _selection_load(self) -> None:
+        canvas = self._active_canvas()
+        if canvas is None:
+            return
+        names = canvas.saved_selection_names()
+        if not names:
+            return
+        from PySide6.QtWidgets import QInputDialog
+        name, ok = QInputDialog.getItem(self, "Загрузить выделение", "Имя:", names, 0, False)
+        if ok and name:
+            canvas.load_selection(name)
 
     def _selection_all(self) -> None:
         canvas = self._active_canvas()
@@ -1095,20 +1408,20 @@ class MainWindow(QMainWindow):
 
     def _on_tracker_focus_changed(self, win: ImageWindow | None) -> None:
         """Колбэк от FocusTracker: обновить панели при смене активного окна."""
-        if win is not None:
-            if self._closing:
-                return
-            self.layers.refresh()
-            self.history.refresh()
-            self._sync_history_actions()
-            if win.canvas is not None:
-                self.tools.set_canvas(win.canvas)
-            self._emit_active_doc()
-        else:
-            last = self.focus_tracker.active_window
-            if last is not None and last.isVisible() and last.canvas is not None:
-                self.tools.set_canvas(last.canvas)
-            self.focus_tracker.dump_focus_stack("focus.main")
+        if win is None:
+            self.tools.set_canvas(self.canvas)
+            self.options_bar.set_canvas(self.canvas)
+            return
+        if self._closing:
+            return
+        self.tools.set_canvas(win.canvas)
+        self.options_bar.set_canvas(win.canvas)
+        self.layers.refresh()
+        self.history.refresh()
+        self._sync_history_actions()
+        if win.canvas is not None:
+            self.tools.set_canvas(win.canvas)
+        self._emit_active_doc()
 
     def _emit_active_doc(self) -> None:
         """Оповестить панели о смене активного документа через EventBus."""

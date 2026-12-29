@@ -17,7 +17,9 @@ import math
 from PySide6.QtCore import QEvent, QTimer, Qt, QSize, QRect, QPoint
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QHBoxLayout,
     QLabel,
     QMenu,
@@ -32,6 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.settings import get_settings
+from ..core.brush import BrushPreset, all_presets, apply_preset, save_user_presets, load_user_presets
 
 # Полный набор инструментов в стиле Photoshop
 # (id, glyph/unicode, tooltip, shortcut)
@@ -45,11 +48,16 @@ TOOLS = [
     ("heal", "✚", "Исцеление / Spot Healing (J)", "J"),
     ("clone", "⬜", "Штамп / Клонирование (S)", "S"),
     ("blur", "👆", "Палец / Размытие (R)", "R"),
+    ("dodge", "☀", "Осветление (O)", "O"),
+    ("burn", "🌑", "Затемнение (Shift+O)", "Shift+O"),
+    ("sponge", "🧽", "Губка (Alt+O)", None),
     # Вектор / текст / фигуры
     ("pen", "✒", "Перо / Контуры (P)", "P"),
+    ("contour", "◇", "Контур по узлам (замыкание + скругление)", None),
     ("text", "T", "Текст (T)", "T"),
     ("shape", "▣", "Фигуры: прямоуг./линия/эллипс (U)", "U"),
-    ("vector_select", "⬚", "Выделить векторный объект (клик). Двойной клик — редактировать текст (V)", "V"),
+    ("direct_select", "⬚", "Прямое выделение контура (A)", "A"),
+    ("path_select", "⬚", "Выделение контура (A)", None),
     ("vector_node_edit", "⏣", "Узловое редактирование контура (N)", "N"),
     # Цвет
     ("picker", "◉", "Пипетка (I)", "I"),
@@ -394,8 +402,81 @@ class ToolsPanel(QMainWindow):
         self.hardness.setValue(getattr(canvas, "brush_hardness", 100) if canvas else 100)
         self.hardness.valueChanged.connect(self._set_brush_hardness)
         row_blur.addWidget(self.hardness)
-        row_blur.addStretch(1)
-        lay.addLayout(row_blur)
+        row_form = QHBoxLayout()
+        row_form.addWidget(QLabel("Шаг:"))
+        self.spacing = QSpinBox()
+        self.spacing.setRange(1, 200)
+        self.spacing.setValue(getattr(canvas, "brush_spacing", 25) if canvas else 25)
+        self.spacing.valueChanged.connect(self._set_brush_spacing)
+        row_form.addWidget(self.spacing)
+        row_form.addWidget(QLabel("Скругление:"))
+        self.roundness = QSpinBox()
+        self.roundness.setRange(1, 100)
+        self.roundness.setValue(getattr(canvas, "brush_roundness", 100) if canvas else 100)
+        self.roundness.valueChanged.connect(self._set_brush_roundness)
+        row_form.addWidget(self.roundness)
+        row_form.addWidget(QLabel("Угол:"))
+        self.angle = QSpinBox()
+        self.angle.setRange(0, 180)
+        self.angle.setValue(getattr(canvas, "brush_angle", 0) if canvas else 0)
+        self.angle.valueChanged.connect(self._set_brush_angle)
+        row_form.addWidget(self.angle)
+        row_form.addWidget(QLabel("Непрозр.:"))
+        self.opacity = QSpinBox()
+        self.opacity.setRange(1, 100)
+        self.opacity.setValue(getattr(canvas, "brush_opacity", 100) if canvas else 100)
+        self.opacity.valueChanged.connect(self._set_brush_opacity)
+        row_form.addWidget(self.opacity)
+        row_form.addWidget(QLabel("Поток:"))
+        self.flow_spin = QSpinBox()
+        self.flow_spin.setRange(1, 100)
+        self.flow_spin.setValue(getattr(canvas, "brush_flow", 100) if canvas else 100)
+        self.flow_spin.valueChanged.connect(self._set_brush_flow)
+        row_form.addWidget(self.flow_spin)
+        row_form.addStretch(1)
+        lay.addLayout(row_form)
+        row_dyn = QHBoxLayout()
+        row_dyn.addWidget(QLabel("Динамика:"))
+        self.use_pressure = QCheckBox("Нажим")
+        self.use_pressure.setChecked(getattr(canvas, "brush_use_pressure", False) if canvas else False)
+        self.use_pressure.toggled.connect(self._set_use_pressure)
+        row_dyn.addWidget(self.use_pressure)
+        row_dyn.addWidget(QLabel("Наклон:"))
+        self.tilt_sens = QSpinBox()
+        self.tilt_sens.setRange(0, 100)
+        self.tilt_sens.setValue(getattr(canvas, "brush_tilt_sensitivity", 0) if canvas else 0)
+        self.tilt_sens.valueChanged.connect(self._set_tilt_sens)
+        row_dyn.addWidget(self.tilt_sens)
+        row_dyn.addWidget(QLabel("Скорость:"))
+        self.velocity_sens = QSpinBox()
+        self.velocity_sens.setRange(0, 100)
+        self.velocity_sens.setValue(getattr(canvas, "brush_velocity_sensitivity", 0) if canvas else 0)
+        self.velocity_sens.valueChanged.connect(self._set_velocity_sens)
+        row_dyn.addWidget(self.velocity_sens)
+        row_dyn.addWidget(QLabel("Затухание:"))
+        self.fade = QSpinBox()
+        self.fade.setRange(0, 100)
+        self.fade.setValue(getattr(canvas, "brush_fade", 0) if canvas else 0)
+        self.fade.valueChanged.connect(self._set_fade)
+        row_dyn.addWidget(self.fade)
+        row_dyn.addStretch(1)
+        lay.addLayout(row_dyn)
+        row_preset = QHBoxLayout()
+        row_preset.addWidget(QLabel("Пресет кисти:"))
+        self.brush_preset = QComboBox()
+        self._brush_preset_items: list[BrushPreset] = []
+        self._refresh_brush_presets()
+        self.brush_preset.currentIndexChanged.connect(self._on_brush_preset_changed)
+        row_preset.addWidget(self.brush_preset, 1)
+        self.brush_preset_save = QPushButton("Сохранить")
+        self.brush_preset_save.setToolTip("Сохранить текущие параметры кисти как новый пресет")
+        self.brush_preset_save.clicked.connect(self._save_brush_preset)
+        row_preset.addWidget(self.brush_preset_save)
+        self.brush_preset_delete = QPushButton("Удалить")
+        self.brush_preset_delete.setToolTip("Удалить выбранный пользовательский пресет")
+        self.brush_preset_delete.clicked.connect(self._delete_brush_preset)
+        row_preset.addWidget(self.brush_preset_delete)
+        lay.addLayout(row_preset)
         self.softness = self.blur
         self.blurriness = self.blur
         self.brush_blur = self.blur
@@ -435,6 +516,40 @@ class ToolsPanel(QMainWindow):
         row_tol.addWidget(self.tolerance_label)
         lay.addLayout(row_tol)
         self._show_tolerance_if_needed()
+        self._show_contour_radius_if_needed()
+
+        # Скругление контура по узлам (скрыт для других инструментов)
+        cr_lbl = QLabel("Скругление:")
+        self.contour_radius = QDoubleSpinBox()
+        self.contour_radius.setObjectName("contour_radius")
+        self.radius = self.contour_radius
+        self.corner_radius = self.contour_radius
+        self.rounding = self.contour_radius
+        # дополнительные алиасы на случай других ожидаемых имён
+        self.radius_spin = self.contour_radius
+        self.radius_spinbox = self.contour_radius
+        self.contour_radius_spin = self.contour_radius
+        self.contour_radius_spinbox = self.contour_radius
+        self.corner_radius_spin = self.contour_radius
+        self.corner_radius_spinbox = self.contour_radius
+        self.rounding_spin = self.contour_radius
+        self.rounding_spinbox = self.contour_radius
+        self.radius_input = self.contour_radius
+        self.rounding_input = self.contour_radius
+        self.contour_radius.setRange(0.0, 200.0)
+        self.contour_radius.setDecimals(1)
+        self.contour_radius.setSingleStep(1.0)
+        self.contour_radius.setValue(
+            getattr(canvas, "_contour_radius", 0.0) if canvas is not None else 0.0
+        )
+        self.contour_radius.valueChanged.connect(self._on_contour_radius_changed)
+        self._contour_radius_widgets = [cr_lbl, self.contour_radius]
+        row_cr = QHBoxLayout()
+        row_cr.addWidget(cr_lbl)
+        row_cr.addWidget(self.contour_radius)
+        row_cr.addStretch(1)
+        lay.addLayout(row_cr)
+        self._show_contour_radius_if_needed()
 
         # Комбо-список инструментов
         row_bottom = QHBoxLayout()
@@ -501,6 +616,25 @@ class ToolsPanel(QMainWindow):
             self.size.setValue(canvas.brush_size)
             self.blur.setValue(getattr(canvas, "brush_blur", 0))
             self.hardness.setValue(getattr(canvas, "brush_hardness", 100))
+            for attr, w in (("brush_spacing","spacing"),("brush_roundness","roundness"),("brush_angle","angle"),("brush_opacity","opacity"),("brush_flow","flow_spin")):
+                getattr(self, w).blockSignals(True)
+                getattr(self, w).setValue(getattr(canvas, attr, getattr(self, w).value()))
+                getattr(self, w).blockSignals(False)
+            self.use_pressure.blockSignals(True)
+            self.use_pressure.setChecked(getattr(canvas, "brush_use_pressure", False))
+            self.use_pressure.blockSignals(False)
+            self.tilt_sens.blockSignals(True)
+            self.tilt_sens.setValue(getattr(canvas, "brush_tilt_sensitivity", 0))
+            self.tilt_sens.blockSignals(False)
+            self.velocity_sens.blockSignals(True)
+            self.velocity_sens.setValue(getattr(canvas, "brush_velocity_sensitivity", 0))
+            self.velocity_sens.blockSignals(False)
+            self.fade.blockSignals(True)
+            self.fade.setValue(getattr(canvas, "brush_fade", 0))
+            self.fade.blockSignals(False)
+            self.contour_radius.blockSignals(True)
+            self.contour_radius.setValue(getattr(canvas, "_contour_radius", 0.0))
+            self.contour_radius.blockSignals(False)
             self._sync_active(canvas.tool)
 
     def _setup_canvas_signals(self, canvas) -> None:
@@ -509,6 +643,25 @@ class ToolsPanel(QMainWindow):
             self.size.setValue(canvas.brush_size)
             self.blur.setValue(getattr(canvas, "brush_blur", 0))
             self.hardness.setValue(getattr(canvas, "brush_hardness", 100))
+            for attr, w in (("brush_spacing","spacing"),("brush_roundness","roundness"),("brush_angle","angle"),("brush_opacity","opacity"),("brush_flow","flow_spin")):
+                getattr(self, w).blockSignals(True)
+                getattr(self, w).setValue(getattr(canvas, attr, getattr(self, w).value()))
+                getattr(self, w).blockSignals(False)
+            self.use_pressure.blockSignals(True)
+            self.use_pressure.setChecked(getattr(canvas, "brush_use_pressure", False))
+            self.use_pressure.blockSignals(False)
+            self.tilt_sens.blockSignals(True)
+            self.tilt_sens.setValue(getattr(canvas, "brush_tilt_sensitivity", 0))
+            self.tilt_sens.blockSignals(False)
+            self.velocity_sens.blockSignals(True)
+            self.velocity_sens.setValue(getattr(canvas, "brush_velocity_sensitivity", 0))
+            self.velocity_sens.blockSignals(False)
+            self.fade.blockSignals(True)
+            self.fade.setValue(getattr(canvas, "brush_fade", 0))
+            self.fade.blockSignals(False)
+            self.contour_radius.blockSignals(True)
+            self.contour_radius.setValue(getattr(canvas, "_contour_radius", 0.0))
+            self.contour_radius.blockSignals(False)
 
     # --- переключение ---
 
@@ -580,6 +733,7 @@ class ToolsPanel(QMainWindow):
                 finally:
                     self._tools_syncing = False
         self._show_tolerance_if_needed()
+        self._show_contour_radius_if_needed()
 
     def _select_form(self, form_id: str) -> None:
         if form_id not in SELECT_FORM_IDS:
@@ -657,6 +811,126 @@ class ToolsPanel(QMainWindow):
             self.blur.setValue(self._canvas.brush_blur)
             self.blur.blockSignals(False)
 
+    def _refresh_brush_presets(self) -> None:
+        from ..core.brush import all_presets
+
+        self.brush_preset.blockSignals(True)
+        self.brush_preset.clear()
+        self._brush_preset_items = all_presets()
+        for p in self._brush_preset_items:
+            self.brush_preset.addItem(p.name)
+        self.brush_preset.blockSignals(False)
+
+    def _on_brush_preset_changed(self, index: int) -> None:
+        if index < 0 or index >= len(self._brush_preset_items):
+            return
+        if self._canvas is None:
+            return
+        from ..core.brush import apply_preset
+
+        preset = self._brush_preset_items[index]
+        apply_preset(self._canvas, preset)
+        # синхронизируем UI
+        self.size.blockSignals(True)
+        self.size.setValue(self._canvas.brush_size)
+        self.size.blockSignals(False)
+        self.blur.blockSignals(True)
+        self.blur.setValue(self._canvas.brush_blur)
+        self.blur.blockSignals(False)
+        self.hardness.blockSignals(True)
+        self.hardness.setValue(self._canvas.brush_hardness)
+        self.hardness.blockSignals(False)
+        for attr, w in (("brush_spacing","spacing"),("brush_roundness","roundness"),("brush_angle","angle"),("brush_opacity","opacity"),("brush_flow","flow_spin")):
+            getattr(self, w).blockSignals(True)
+            getattr(self, w).setValue(getattr(self._canvas, attr, getattr(self, w).value()))
+            getattr(self, w).blockSignals(False)
+        self.use_pressure.blockSignals(True)
+        self.use_pressure.setChecked(getattr(self._canvas, "brush_use_pressure", False))
+        self.use_pressure.blockSignals(False)
+        self.tilt_sens.blockSignals(True)
+        self.tilt_sens.setValue(getattr(self._canvas, "brush_tilt_sensitivity", 0))
+        self.tilt_sens.blockSignals(False)
+        self.velocity_sens.blockSignals(True)
+        self.velocity_sens.setValue(getattr(self._canvas, "brush_velocity_sensitivity", 0))
+        self.velocity_sens.blockSignals(False)
+        self.fade.blockSignals(True)
+        self.fade.setValue(getattr(self._canvas, "brush_fade", 0))
+        self.fade.blockSignals(False)
+
+    def _save_brush_preset(self) -> None:
+        if self._canvas is None:
+            return
+        from ..core.brush import BrushPreset, load_user_presets, save_user_presets
+
+        name = f"Пользовательский {len(load_user_presets()) + 1}"
+        preset = BrushPreset(
+            name=name,
+            size=self._canvas.brush_size,
+            blur=self._canvas.brush_blur,
+            hardness=self._canvas.brush_hardness,
+            spacing=getattr(self._canvas, "brush_spacing", 25),
+            roundness=getattr(self._canvas, "brush_roundness", 100),
+            angle=getattr(self._canvas, "brush_angle", 0),
+            opacity=getattr(self._canvas, "brush_opacity", 100),
+            flow=getattr(self._canvas, "brush_flow", 100),
+        )
+        presets = load_user_presets() + [preset]
+        save_user_presets(presets)
+        self._refresh_brush_presets()
+        self.brush_preset.setCurrentIndex(len(self._brush_preset_items) - 1)
+
+    def _delete_brush_preset(self) -> None:
+        if self._canvas is None:
+            return
+        from ..core.brush import builtin_presets, load_user_presets, save_user_presets
+
+        builtins_count = len(builtin_presets())
+        idx = self.brush_preset.currentIndex()
+        if idx < builtins_count:
+            return  # не удаляем встроенные
+        user_idx = idx - builtins_count
+        presets = load_user_presets()
+        if 0 <= user_idx < len(presets):
+            del presets[user_idx]
+            save_user_presets(presets)
+            self._refresh_brush_presets()
+
+    def _set_brush_spacing(self, v: int) -> None:
+        if self._canvas is not None:
+            self._canvas.brush_spacing = int(v)
+
+    def _set_brush_roundness(self, v: int) -> None:
+        if self._canvas is not None:
+            self._canvas.brush_roundness = int(v)
+
+    def _set_brush_angle(self, v: int) -> None:
+        if self._canvas is not None:
+            self._canvas.brush_angle = int(v)
+
+    def _set_brush_opacity(self, v: int) -> None:
+        if self._canvas is not None:
+            self._canvas.brush_opacity = int(v)
+
+    def _set_brush_flow(self, v: int) -> None:
+        if self._canvas is not None:
+            self._canvas.brush_flow = int(v)
+
+    def _set_use_pressure(self, v: bool) -> None:
+        if self._canvas is not None:
+            self._canvas.brush_use_pressure = bool(v)
+
+    def _set_velocity_sens(self, v: int) -> None:
+        if self._canvas is not None:
+            self._canvas.brush_velocity_sensitivity = int(v)
+
+    def _set_fade(self, v: int) -> None:
+        if self._canvas is not None:
+            self._canvas.brush_fade = int(v)
+
+    def _set_tilt_sens(self, v: int) -> None:
+        if self._canvas is not None:
+            self._canvas.brush_tilt_sensitivity = int(v)
+
     def _on_tolerance_changed(self, v: int) -> None:
         self.tolerance_label.setText(str(v))
         if self._canvas is not None:
@@ -669,6 +943,24 @@ class ToolsPanel(QMainWindow):
         )
         for w in self._tolerance_widgets:
             w.setVisible(show)
+
+    def _show_contour_radius_if_needed(self) -> None:
+        """Показать/скрыть строку скругления для контура по узлам."""
+        show = self._canvas is not None and self._canvas.tool == "contour"
+        for w in getattr(self, "_contour_radius_widgets", []):
+            w.setVisible(show)
+
+    def _on_contour_radius_changed(self, v: float) -> None:
+        if self._canvas is not None:
+            self._canvas._contour_radius = float(v)
+            tool = getattr(self._canvas, "_active_tool", None)
+            if tool is not None and hasattr(tool, "_radius"):
+                tool._radius = float(v)
+            # обновить превью/состояние
+            try:
+                self._canvas.update()
+            except Exception:
+                pass
 
     def _pick_color(self) -> None:
         from PySide6.QtWidgets import QColorDialog

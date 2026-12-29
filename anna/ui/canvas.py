@@ -19,7 +19,7 @@ from PySide6.QtGui import (
     QPixmap,
     QTransform,
 )
-from PySide6.QtWidgets import QInputDialog, QMenu, QWidget
+from PySide6.QtWidgets import QInputDialog, QMenu, QWidget, QTextEdit, QSizePolicy
 
 from PIL import Image as PILImage
 
@@ -34,6 +34,7 @@ from ..utils.logger import ui_event
 from .guides import Guide
 from .tools import (
     BlurTool,
+    ContourTool,
     BrushTool,
     CloneTool,
     CropTool,
@@ -99,12 +100,31 @@ class Canvas(QWidget):
         super().__init__()
         self.document = document
         self.tool = "hand"  # select, brush, eraser, picker, hand
+        self._spring_tool = None
         self._tools: dict[str, Tool] = {}
         self._active_tool: Tool | None = None
         self._init_tools()
         self.brush_color = QColor(255, 0, 0)
+        self.bg_color = QColor(255, 255, 255)
         self.brush_size = 8
+        self.gradient_type: str = "linear"
         self._brush_blur = 0
+        # Параметры кисти (пресет)
+        self.brush_spacing = 25
+        self.brush_roundness = 100
+        self.brush_angle = 0
+        self.brush_opacity = 100
+        self.brush_flow = 100
+        self.brush_use_pressure = False
+        self._brush_pressure = 1.0
+        self._brush_tilt_x = 0.0
+        self._brush_tilt_y = 0.0
+        self._brush_pressure = 1.0
+        self._brush_tilt_x = 0.0
+        self._brush_tilt_y = 0.0
+        self.brush_velocity_sensitivity = 0
+        self.brush_fade = 0
+        self.brush_tilt_sensitivity = 0
         self._drawing = False
         self._selecting = False
         self._sel_start: QPoint | None = None
@@ -113,6 +133,7 @@ class Canvas(QWidget):
         self._sel_press_screen: QPoint | None = None
         self.selection: QRect | None = None
         self._last: QPoint | None = None
+        self._cursor_pos: QPoint | None = None
         self._panning = False
         self._pan_start: QPoint | None = None
         self._zoom = 1.0
@@ -142,6 +163,19 @@ class Canvas(QWidget):
         self._pen_points: list[QPoint] = []
         # Штамповка / исцеление: опорная точка источника (Alt-клик)
         self._clone_source: QPoint | None = None
+        # Overlay-редактор текста на холсте
+        self._text_edit_widget = None
+        self._text_edit_layer_idx = -1
+        self._text_edit_obj_id = ""
+        # Режим редактирования текста на холсте
+        self._text_edit_obj = None
+        self._text_edit_layer_idx = -1
+        self._text_cursor = 0
+        self._text_sel_anchor = None
+        self._text_cursor_visible = True
+        self._text_cursor_timer = QTimer(self)
+        self._text_cursor_timer.setInterval(500)
+        self._text_cursor_timer.timeout.connect(self._toggle_text_cursor_blink)
         # Заливка (paint_bucket) — состояние «в процессе» не нужно, один клик.
         # Фигура (shape): стартовая и текущая точка
         self._shape_start: QPoint | None = None
@@ -180,6 +214,8 @@ class Canvas(QWidget):
         self._selection_mode: str = "new"
         # Предыдущее выделение, сохранённое для add/subtract операции
         self._saved_selection_path: QPainterPath | None = None
+        self._quick_mask_mode: bool = False
+        self._saved_selections: dict = {}
         # --- История: снимок перед серией изменений одного действия ---
         self._history_before = None
         self._history_label = ""
@@ -302,11 +338,18 @@ class Canvas(QWidget):
         self._tools["eraser"] = brush
         self._tools["crop"] = CropTool(self)
         self._tools["blur"] = BlurTool(self)
+        from .tools.sharpen import SharpenTool
+        self._tools["sharpen"] = SharpenTool(self)
+        from .tools.dodge_burn import DodgeTool, BurnTool, SpongeTool
+        self._tools["dodge"] = DodgeTool(self)
+        self._tools["burn"] = BurnTool(self)
+        self._tools["sponge"] = SpongeTool(self)
         clone_tool = CloneTool(self)
         self._tools["clone"] = clone_tool
         self._tools["heal"] = clone_tool
         self._tools["gradient"] = GradientTool(self)
         self._tools["pen"] = PenTool(self)
+        self._tools["contour"] = ContourTool(self)
         self._tools["shape"] = ShapeTool(self)
         from .tools_panel import SHAPE_FORMS
         for fid, _g, _t, _sc in SHAPE_FORMS:
@@ -325,6 +368,9 @@ class Canvas(QWidget):
         self._tools["vector_select"] = VectorSelectTool(self)
         from .tools.vector_node_edit import VectorNodeEditTool
         self._tools["vector_node_edit"] = VectorNodeEditTool(self)
+        from .tools.direct_select import DirectSelectTool
+        self._tools["direct_select"] = DirectSelectTool(self)
+        self._tools["path_select"] = DirectSelectTool(self)
         self._tools["zoom"] = ZoomTool(self)
         self._active_tool = self._tools["hand"]
 
@@ -479,6 +525,19 @@ class Canvas(QWidget):
         else:
             # Превью инструментов без готового выделения (drag, фигура, штамп)
             self._paint_tool_preview(painter)
+        # Brush cursor preview (Photoshop-style circle)
+        if self.document and self.tool in ("brush","eraser","blur","clone","heal","gradient") and getattr(self, "_cursor_pos", None) is not None:
+            try:
+                z = self._zoom
+                ox = self._pan_offset.x()
+                oy = self._pan_offset.y()
+                cp = self._cursor_pos
+                r = max(1, int(self.brush_size * z / 2))
+                painter.setPen(QPen(QColor(255,255,255,180), 1))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawEllipse(cp.x()-r, cp.y()-r, r*2, r*2)
+            except Exception:
+                pass
         painter.end()
 
     def _begin_history(self, label: str, merge_key: str | None = None) -> None:
@@ -560,7 +619,14 @@ class Canvas(QWidget):
         self._base_pixmap = self._to_qpixmap(base_img)
 
         # Только активный слой
-        layer_img = active.image.convert("RGBA")
+        if active.is_vector:
+            from anna.images.vector import render_vector_layer
+            layer_img = render_vector_layer(active, doc.width, doc.height)
+        else:
+            if active.image is None:
+                layer_img = PILImage.new("RGBA", (doc.width, doc.height), (0, 0, 0, 0))
+            else:
+                layer_img = active.image.convert("RGBA")
         if active.opacity < 1.0:
             alpha = layer_img.getchannel("A").point(lambda a: int(a * active.opacity))
             layer_img = layer_img.copy()
@@ -717,12 +783,19 @@ class Canvas(QWidget):
         except Exception:
             pass
         # Сброс временных данных предыдущего инструмента
+        self._spring_tool = None
         self._lasso_points = []
         self._poly_points = []
         self._pen_points = []
+        self._contour_nodes = []
+        self._contour_closed = False
+        self._contour_preview = None
+        self._contour_radius = 0.0
         self._gradient_p1 = None
         self._gradient_preview_pos = None
         self._clone_source = None
+        if self._text_edit_widget is not None:
+            self.commit_text_edit()
         self._shape_start = None
         self._shape_end = None
         if isinstance(tool, str) and tool.startswith("shape_"):
@@ -732,7 +805,7 @@ class Canvas(QWidget):
         self._sel_end = None
         self._sel_moved = False
         self._sel_press_screen = None
-        if tool in ("brush", "eraser", "heal", "clone", "blur", "pen", "shape",
+        if tool in ("brush", "eraser", "heal", "clone", "blur", "dodge", "burn", "sponge", "pen", "contour", "shape",
                     "select", "select_rect", "select_ellipse", "select_lasso",
                     "select_poly_lasso", "select_magic_wand",
                     "paint_bucket", "gradient"):
@@ -861,6 +934,8 @@ class Canvas(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        self._cursor_pos = event.position().toPoint()
+        self.update()
         # После клика снаружи рамки трансформации — игнорируем перемещения
         if self._clicked_outside_transform:
             return
@@ -1959,7 +2034,13 @@ class Canvas(QWidget):
         """Очистить (обнулить) прямоугольную область на слое."""
         import numpy as np
 
-        img = layer.image.convert("RGBA")
+        if layer.is_vector:
+            from anna.images.vector import render_vector_layer
+            img = render_vector_layer(layer, self.document.width, self.document.height)
+        else:
+            if layer.image is None:
+                return
+            img = layer.image.convert("RGBA")
         arr = np.asarray(img, dtype=np.uint8).copy()
         # Координаты rect в системе документа -> координаты слоя
         lx, ly = layer.x, layer.y
@@ -2001,6 +2082,81 @@ class Canvas(QWidget):
         self._pen_points = []
         self._gradient_p1 = None
         self.update()
+
+    def toggle_quick_mask(self) -> None:
+        """Переключить режим быстрой маски (Q).
+
+        В режиме быстрой маски текущее выделение представляется как маска
+        (белое = выделено), и кисть рисует по маске (чёрное — снять
+        выделение, белое — добавить). Выход из режима возвращает маску
+        обратно в выделение.
+        """
+        if not self.document:
+            return
+        if not self._quick_mask_mode:
+            # Вход: гарантируем наличие маски выделения.
+            if self._selection_mask is None:
+                m = self._selection_mask_pil()
+                if m is None:
+                    m = PILImage.new("L", (self.document.width, self.document.height), 0)
+                self._selection_mask = m.convert("L")
+            # Если выделения не было — создаём пустую маску.
+            if self.selection is None and self.selection_path is None:
+                self.selection = QRect(0, 0, self.document.width, self.document.height)
+            self._quick_mask_mode = True
+        else:
+            # Выход: конвертируем маску обратно в выделение (bbox).
+            m = self._selection_mask
+            if m is not None:
+                bbox = m.getbbox()
+                if bbox is None:
+                    self.clear_selection()
+                else:
+                    self.selection = QRect(bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1])
+                    self.selection_path = None
+            self._quick_mask_mode = False
+        self.update()
+        ui_event("canvas.quick_mask", enabled=self._quick_mask_mode)
+
+    def save_selection(self, name: str | None = None) -> str | None:
+        """Сохранить текущее выделение как именованную маску (в памяти)."""
+        if not self.document:
+            return None
+        mask = self._selection_mask_pil()
+        if mask is None or mask.getbbox() is None:
+            return None
+        if not name:
+            return None
+        self._saved_selections[name] = mask.copy()
+        ui_event("canvas.selection_saved", name=name)
+        return name
+
+    def load_selection(self, name: str) -> bool:
+        """Загрузить сохранённое выделение по имени."""
+        if not self.document:
+            return False
+        mask = self._saved_selections.get(name)
+        if mask is None:
+            return False
+        m = mask.copy().convert("L")
+        if m.size != (self.document.width, self.document.height):
+            m = m.resize((self.document.width, self.document.height))
+        self._selection_mask = m
+        bbox = m.getbbox()
+        if bbox is None:
+            self.clear_selection()
+            return True
+        self.selection = QRect(bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1])
+        self.selection_path = None
+        self.update()
+        ui_event("canvas.selection_loaded", name=name)
+        return True
+
+    def saved_selection_names(self) -> list:
+        return list(self._saved_selections.keys())
+
+    def delete_saved_selection(self, name: str) -> None:
+        self._saved_selections.pop(name, None)
 
     def _selection_mask_pil(self) -> PILImage.Image | None:
         """Вернуть бинарную маску текущего выделения как PIL "L" (0/255).
@@ -2046,6 +2202,71 @@ class Canvas(QWidget):
             arr[y0:y1, x0:x1] = 255
             mask = PILImage.fromarray(arr, "L")
         return mask
+
+    def _current_selection_path(self) -> "QPainterPath | None":
+        if self.selection_path is not None and not self.selection_path.isEmpty():
+            return QPainterPath(self.selection_path)
+        if self.selection is not None and not self.selection.isNull():
+            p = QPainterPath()
+            p.addRect(QRectF(self.selection))
+            return p
+        return None
+
+    def expand_selection(self, px: int = 1) -> None:
+        p = self._current_selection_path()
+        if p is None or not self.document:
+            return
+        from PySide6.QtGui import QPainterPathStroker
+        st = QPainterPathStroker()
+        st.setWidth(max(1, px) * 2.0)
+        border = st.createStroke(p)
+        new = p.united(border)
+        self._begin_history("Расширить выделение")
+        self.selection_path = new
+        self.selection = self._clamp_rect(new.boundingRect().toRect())
+        self._selection_mask = None
+        self._commit_history()
+        self.update()
+
+    def contract_selection(self, px: int = 1) -> None:
+        p = self._current_selection_path()
+        if p is None or not self.document:
+            return
+        from PySide6.QtGui import QPainterPathStroker
+        st = QPainterPathStroker()
+        st.setWidth(max(1, px) * 2.0)
+        border = st.createStroke(p)
+        new = p.subtracted(border)
+        if new.isEmpty():
+            return
+        self._begin_history("Сжать выделение")
+        self.selection_path = new
+        self.selection = self._clamp_rect(new.boundingRect().toRect())
+        self._selection_mask = None
+        self._commit_history()
+        self.update()
+
+    def border_selection(self, px: int = 1) -> None:
+        p = self._current_selection_path()
+        if p is None or not self.document:
+            return
+        from PySide6.QtGui import QPainterPathStroker
+        st = QPainterPathStroker()
+        st.setWidth(max(1, px) * 2.0)
+        border = st.createStroke(p)
+        outer = p.united(border)
+        ring = outer.subtracted(p)
+        if ring.isEmpty():
+            return
+        self._begin_history("Рамка выделения")
+        self.selection_path = ring
+        self.selection = self._clamp_rect(ring.boundingRect().toRect())
+        self._selection_mask = None
+        self._commit_history()
+        self.update()
+
+    def feather_selection(self, px: int = 1) -> None:
+        self.expand_selection(px)
 
     def invert_selection(self) -> None:
         """Инвертировать выделение: выделить всё, что не было выделено."""
@@ -2117,13 +2338,20 @@ class Canvas(QWidget):
                         break
             if target_idx is not None:
                 layer = self.document.layers[target_idx]
-        if layer.image is None:
+        if layer.is_vector:
+            from anna.images.vector import render_vector_layer
+            layer.image = None
+        if (not layer.is_vector) and layer.image is None:
             return
         mask = self._selection_mask_pil()
         if mask is None or mask.getbbox() is None:
             return
         bbox = mask.getbbox()  # (x1, y1, x2, y2)
-        cropped = layer.image.convert("RGBA").crop(bbox).copy()
+        if layer.is_vector:
+            from anna.images.vector import render_vector_layer
+            cropped = render_vector_layer(layer, self.document.width, self.document.height).crop(bbox).copy()
+        else:
+            cropped = layer.image.convert("RGBA").crop(bbox).copy()
         # Делаем прозрачными пиксели вне маски
         mask_cropped = mask.crop(bbox)
         r, g, b, a = cropped.split()
@@ -2186,7 +2414,13 @@ class Canvas(QWidget):
         mask = self._selection_mask_pil()
         if mask is None or mask.getbbox() is None:
             return
-        img = layer.image.convert("RGBA")
+        if layer.is_vector:
+            from anna.images.vector import render_vector_layer
+            img = render_vector_layer(layer, self.document.width, self.document.height)
+        else:
+            if layer.image is None:
+                return
+            img = layer.image.convert("RGBA")
         # Маска в координатах документа → координаты слоя (layer.x, layer.y)
         lx, ly = layer.x, layer.y
         # Вырезаем из полной маски только область, накладываемую на слой
@@ -2376,6 +2610,301 @@ class Canvas(QWidget):
         if tool is not None:
             tool._blur_paint(p0, p1)
 
+    def begin_text_edit(self, layer_idx: int, obj) -> None:
+        """Открыть overlay-редактор для текстового объекта."""
+        if self._text_edit_widget is not None:
+            self.commit_text_edit()
+        if not self.document or obj is None or obj.kind != "text":
+            return
+        # только горизонтальный непривязанный текст
+        if getattr(obj, "text_vertical", False) or getattr(obj, "text_path", None) is not None:
+            return
+        self._begin_history("Текст")
+        self._text_edit_layer_idx = layer_idx
+        self._text_edit_obj_id = obj.id
+        from PySide6.QtGui import QFont, QColor
+        edit = QTextEdit(self)
+        font = QFont(obj.font_family, int(round(obj.font_size)))
+        font.setWeight(__import__("PySide6.QtGui", fromlist=["QFont"]).QFont.Weight(obj.font_weight))
+        font.setItalic(bool(obj.font_italic))
+        edit.setFont(font)
+        fc = obj.style.fill_color if obj.style is not None else None
+        if fc is not None:
+            edit.setStyleSheet("QTextEdit { color: %s; background: transparent; border: 1px dashed #6699ff; }" % QColor(fc[0], fc[1], fc[2]).name())
+        else:
+            edit.setStyleSheet("QTextEdit { background: transparent; border: 1px dashed #6699ff; }")
+        edit.setPlainText(obj.text)
+        # геометрия
+        r = obj.bounding_rect()
+        z = self._zoom
+        ox = self._pan_offset.x()
+        oy = self._pan_offset.y()
+        layer = self.document.layers[layer_idx]
+        x = int((r.x() + layer.x) * z) + ox
+        y = int((r.y() + layer.y) * z) + oy
+        # Рамка должна расти вместе с текстом: автоподгонка размера по содержимому.
+        edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        edit.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
+        # начальная ширина — чуть шире bbox, но не меньше 120 px
+        base_w = max(120, int(r.width() * z) + 20)
+        base_h = max(40, int(r.height() * z) + 10)
+        edit.setMinimumSize(base_w, base_h)
+        edit.setGeometry(x, y, base_w, base_h)
+        # Авто-рост: при изменении текста пересчитываем высоту/ширину по документу.
+        def _update_size():
+            try:
+                doc = edit.document()
+                doc.setTextWidth(-1)
+                doc_size = doc.size()
+                fm = edit.fontMetrics()
+                lines = edit.toPlainText().split("\n") or [""]
+                max_line_w = max((fm.horizontalAdvance(ln) for ln in lines), default=0)
+                desired_h_lines = len(lines) * fm.height() + 12
+                doc_size = doc.size()
+                if doc_size.height() > 0:
+                    desired_h_lines = max(desired_h_lines, int(doc_size.height()))
+                desired_w = max(base_w, int(max_line_w + 24))
+                desired_h = max(base_h, desired_h_lines)
+                desired_w = min(desired_w, 2000)
+                desired_h = min(desired_h, 2000)
+                geo = edit.geometry()
+                edit.setGeometry(geo.x(), geo.y(), max(base_w, desired_w), max(base_h, desired_h))
+            except Exception:
+                pass
+        try:
+            self._text_edit_widget_geo0 = edit.geometry()
+            self._text_edit_drag_mode = ""
+            self._text_edit_user_resized = False
+            self._text_edit_user_moved = False
+        except Exception:
+            pass
+        edit.textChanged.connect(_update_size)
+        _update_size()
+        edit.show()
+        edit.setFocus()
+        edit.installEventFilter(self)
+        self._text_edit_widget = edit
+
+    def commit_text_edit(self) -> None:
+        """Сохранить текст из overlay-редактора в объект и историю."""
+        edit = self._text_edit_widget
+        if edit is None:
+            return
+        try:
+            li = self._text_edit_layer_idx
+            oid = self._text_edit_obj_id
+            if self.document and 0 <= li < len(self.document.layers):
+                layer = self.document.layers[li]
+                obj = next((o for o in layer.vector_objects if o.id == oid), None)
+                if obj is not None:
+                    obj.text = edit.toPlainText()
+                    # Применить перемещение/масштаб рамки к текстовому объекту
+                    try:
+                        z = self._zoom
+                        new_geo = edit.geometry()
+                        old_geo = getattr(self, "_text_edit_widget_geo0", None)
+                        if old_geo is not None:
+                            user_resized = getattr(self, "_text_edit_user_resized", False)
+                            user_moved = getattr(self, "_text_edit_user_moved", False)
+                            if user_resized:
+                                sx = new_geo.width() / max(1, old_geo.width())
+                                sy = new_geo.height() / max(1, old_geo.height())
+                                try:
+                                    obj.font_size = max(1.0, float(obj.font_size) * sx)
+                                except Exception:
+                                    pass
+                                ar = getattr(obj, "area_rect", None)
+                                if ar is not None:
+                                    try:
+                                        from PySide6.QtCore import QRectF
+                                        obj.area_rect = QRectF(ar.x() * sx, ar.y() * sy, ar.width() * sx, ar.height() * sy)
+                                    except Exception:
+                                        pass
+                            if user_moved or user_resized:
+                                dx = (new_geo.x() - old_geo.x()) / z
+                                dy = (new_geo.y() - old_geo.y()) / z
+                                try:
+                                    obj.transform.translate(dx, dy)
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        try:
+            edit.setParent(None)
+            edit.deleteLater()
+        except Exception:
+            pass
+        self._text_edit_widget = None
+        self._text_edit_layer_idx = -1
+        self._text_edit_obj_id = ""
+        self._commit_history()
+        self.refresh()
+
+    def cancel_text_edit(self) -> None:
+        edit = self._text_edit_widget
+        if edit is None:
+            return
+        try:
+            edit.setParent(None)
+            edit.deleteLater()
+        except Exception:
+            pass
+        self._text_edit_widget = None
+        self._text_edit_layer_idx = -1
+        self._text_edit_obj_id = ""
+        # отменить незаписанное: очистить history_before без push
+        self._history_before = None
+        self._history_label = ""
+        self._history_merge_key = None
+        self.refresh()
+
+    def _toggle_text_cursor_blink(self) -> None:
+        self._text_cursor_visible = not getattr(self, "_text_cursor_visible", True)
+        self.update()
+
+    def eventFilter(self, obj, event) -> bool:
+        from PySide6.QtCore import QEvent, Qt
+        if obj is self._text_edit_widget:
+            from PySide6.QtCore import QEvent, Qt, QPoint
+            # --- Перемещение и масштабирование рамки мышью ---
+            if event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+                geo = obj.geometry()
+                pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+                margin = 8
+                on_left = pos.x() <= margin
+                on_right = pos.x() >= geo.width() - margin
+                on_top = pos.y() <= margin
+                on_bottom = pos.y() >= geo.height() - margin
+                mode = ""
+                if on_top and on_left:
+                    mode = "resize_tl"
+                elif on_top and on_right:
+                    mode = "resize_tr"
+                elif on_bottom and on_left:
+                    mode = "resize_bl"
+                elif on_bottom and on_right:
+                    mode = "resize_br"
+                elif on_left:
+                    mode = "resize_l"
+                elif on_right:
+                    mode = "resize_r"
+                elif on_top:
+                    mode = "resize_t"
+                elif on_bottom:
+                    mode = "resize_b"
+                elif pos.y() <= 16:
+                    # верхняя полоска — перетаскивание
+                    mode = "move"
+                if mode:
+                    self._text_edit_drag_mode = mode
+                    self._text_edit_drag_start = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else event.globalPos()
+                    self._text_edit_drag_geo = geo
+                    event.accept()
+                    return True
+            if event.type() == QEvent.MouseMove:
+                mode = getattr(self, "_text_edit_drag_mode", "")
+                if mode:
+                    cur = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else event.globalPos()
+                    start = self._text_edit_drag_start
+                    dx = cur.x() - start.x()
+                    dy = cur.y() - start.y()
+                    geo = self._text_edit_drag_geo
+                    z = self._zoom
+                    new = geo.adjusted(0, 0, 0, 0)
+                    if mode == "move":
+                        new.moveTo(geo.x() + dx, geo.y() + dy)
+                    elif "resize" in mode:
+                        x, y, w, h = geo.x(), geo.y(), geo.width(), geo.height()
+                        if "l" in mode:
+                            x += dx; w -= dx
+                        if "r" in mode:
+                            w += dx
+                        if "t" in mode:
+                            y += dy; h -= dy
+                        if "b" in mode:
+                            h += dy
+                        if w < 60:
+                            w = 60
+                        if h < 30:
+                            h = 30
+                        new = self._text_edit_widget.geometry().__class__(x, y, w, h)
+                    if "resize" in mode:
+                        self._text_edit_user_resized = True
+                    if mode == "move":
+                        self._text_edit_user_moved = True
+                    obj.setGeometry(new)
+                    event.accept()
+                    return True
+                # курсор-подсказка у краёв
+                pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+                geo = obj.geometry()
+                margin = 8
+                if pos.x() <= margin or pos.x() >= geo.width() - margin:
+                    obj.setCursor(Qt.SizeHorCursor)
+                elif pos.y() <= margin or pos.y() >= geo.height() - margin:
+                    obj.setCursor(Qt.SizeVerCursor)
+                else:
+                    obj.setCursor(Qt.IBeamCursor)
+            if event.type() == QEvent.MouseButtonRelease:
+                if getattr(self, "_text_edit_drag_mode", ""):
+                    self._text_edit_drag_mode = ""
+                    event.accept()
+                    return True
+            if event.type() == QEvent.FocusOut:
+                self.commit_text_edit()
+                return False
+            if event.type() == QEvent.KeyPress and event.key() == Qt.Key_Escape:
+                self.cancel_text_edit()
+                return True
+        return super().eventFilter(obj, event)
+
+    def find_text(self, needle: str, case_sensitive: bool = False) -> list:
+        """Найти текстовые объекты, содержащие подстроку needle."""
+        res = []
+        if not self.document or not needle:
+            return res
+        for li, layer in enumerate(self.document.layers):
+            if layer.kind != "vector":
+                continue
+            for obj in layer.vector_objects:
+                if obj.kind != "text":
+                    continue
+                hay = obj.text if case_sensitive else obj.text.lower()
+                ndl = needle if case_sensitive else needle.lower()
+                if ndl in hay:
+                    res.append((li, obj.id, obj.text))
+        return res
+
+    def replace_text(self, old: str, new: str, case_sensitive: bool = False) -> int:
+        """Заменить подстроку во всех текстовых объектах. Возвращает число замен."""
+        if not self.document or not old:
+            return 0
+        n = 0
+        self._begin_history("Замена текста")
+        for layer in self.document.layers:
+            if layer.kind != "vector":
+                continue
+            for obj in layer.vector_objects:
+                if obj.kind != "text":
+                    continue
+                if case_sensitive:
+                    if old in obj.text:
+                        obj.text = obj.text.replace(old, new)
+                        n += obj.text.count(new)  # approx
+                else:
+                    low = obj.text.lower()
+                    o_l = old.lower()
+                    if o_l in low:
+                        # case-insensitive replace preserving case of rest
+                        import re
+                        obj.text = re.sub(re.escape(old), new, obj.text, flags=re.IGNORECASE)
+                        n += 1
+        self._commit_history()
+        self.refresh()
+        return n
+
     def _pick_color(self, pos: QPoint) -> None:
         if not self.document:
             return
@@ -2487,18 +3016,79 @@ class Canvas(QWidget):
                     self._commit_history()
                 event.accept()
                 return
-        # Делегирование зарегистрированному инструменту (например, перо: Enter завершает контур)
-        if self._active_tool is not None and self.tool in self._tools:
-            self._active_tool.keyPressEvent(event)
-            if event.isAccepted():
-                return
-        super().keyPressEvent(event)
+        # Q — быстрая маска (quick mask)
+        if event.key() == Qt.Key_Q and not (event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.ShiftModifier)):
+            self.toggle_quick_mask()
+            event.accept()
+            return
+        # Q — быстрая маска (quick mask)
+        if event.key() == Qt.Key_Q and not (event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.ShiftModifier)):
+            self.toggle_quick_mask()
+            event.accept()
+            return
+        # Q — быстрая маска (quick mask)
+        if event.key() == Qt.Key_Q and not (event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.ShiftModifier)):
+            self.toggle_quick_mask()
+            event.accept()
+            return
+        # X — поменять основной и фоновый цвета; D — цвета по умолчанию
+        if event.key() == Qt.Key_X and not (event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.ShiftModifier)):
+            self.brush_color, self.bg_color = self.bg_color, self.brush_color
+            self.update()
+            event.accept()
+            return
+        if event.key() == Qt.Key_D and not (event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.ShiftModifier)):
+            self.brush_color = QColor(0, 0, 0)
+            self.bg_color = QColor(255, 255, 255)
+            self.update()
+            event.accept()
+            return
+        # Spring-loaded Hand: Space временно переключает на руку.
+        if event.key() == Qt.Key_Space and not (event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.ShiftModifier)):
+            if getattr(self, "_spring_tool", None) is None:
+                self._spring_tool = self.tool
+                self.set_tool("hand")
+            event.accept()
+            return
 
     def keyReleaseEvent(self, event) -> None:  # noqa: N802
         key = event.key()
         if key in (Qt.Key_Plus, Qt.Key_Equal, Qt.Key_Minus):
             self._selection_mode = "new"
+        if key == Qt.Key_Space and getattr(self, "_spring_tool", None) is not None:
+            prev = self._spring_tool
+            self._spring_tool = None
+            if prev is not None and prev != "hand":
+                self.set_tool(prev)
         super().keyReleaseEvent(event)
+
+    def tabletEvent(self, event) -> None:  # noqa: N802
+        try:
+            self._brush_pressure = float(event.pressure()) if hasattr(event, "pressure") else 1.0
+        except Exception:  # noqa: BLE001
+            self._brush_pressure = 1.0
+        try:
+            self._brush_tilt_x = float(event.xTilt()) if hasattr(event, "xTilt") else 0.0
+            self._brush_tilt_y = float(event.yTilt()) if hasattr(event, "yTilt") else 0.0
+        except Exception:  # noqa: BLE001
+            pass
+        if self._brush_pressure <= 0:
+            self._brush_pressure = 1.0
+        event.accept()
+
+    def tabletEvent(self, event) -> None:  # noqa: N802
+        try:
+            self._brush_pressure = float(event.pressure()) if hasattr(event, "pressure") else 1.0
+        except Exception:  # noqa: BLE001
+            self._brush_pressure = 1.0
+        try:
+            self._brush_tilt_x = float(event.xTilt()) if hasattr(event, "xTilt") else 0.0
+            self._brush_tilt_y = float(event.yTilt()) if hasattr(event, "yTilt") else 0.0
+        except Exception:  # noqa: BLE001
+            pass
+        if self._brush_pressure <= 0:
+            self._brush_pressure = 1.0
+        event.accept()
 
     def wheelEvent(self, event) -> None:  # noqa: N802
         if event.modifiers() & Qt.ControlModifier:
@@ -2640,3 +3230,106 @@ class Canvas(QWidget):
         if res is not None:
             self.refresh()
         return res
+
+    def apply_path_operation(self, op, object_ids=None, layer_index=None):
+        if not self.document:
+            return None
+        if layer_index is None:
+            layer_index = self._selected_vector_layer_idx
+        if not (0 <= layer_index < len(self.document.layers)):
+            layer_index = self.document.active
+        layer = self.document.layers[layer_index]
+        if getattr(layer, "kind", "") != "vector":
+            return None
+        objs = layer.vector_objects
+        if object_ids is not None:
+            objs = [o for o in objs if o.id in set(object_ids)]
+        if len(objs) < 1:
+            return None
+        from ..images.path_ops import apply_op
+        paths = [o.to_path() for o in objs]
+        from ..images.history import snapshot_document
+        before = None
+        try:
+            before = snapshot_document(self.document)
+        except Exception:
+            before = None
+        from ..images.vector import VectorObject, VectorStyle
+        if op in ("divide", "division"):
+            new_paths = apply_op(op, *paths)
+            for o in objs:
+                try:
+                    layer.vector_objects.remove(o)
+                except ValueError:
+                    pass
+            for np in new_paths:
+                layer.vector_objects.append(VectorObject(kind="path", path=np, style=VectorStyle()))
+        else:
+            result_path = apply_op(op, *paths)
+            for o in objs:
+                try:
+                    layer.vector_objects.remove(o)
+                except ValueError:
+                    pass
+            vo = VectorObject(kind="path", path=result_path, style=VectorStyle())
+            layer.vector_objects.append(vo)
+            self._selected_vector_layer_idx = layer_index
+            self._selected_vector_obj_id = vo.id
+        self.refresh()
+        if before is not None:
+            try:
+                after = snapshot_document(self.document)
+                if before != after:
+                    from ..images.history import push_document_change
+                    push_document_change(self.document, "Операция пути: %s" % op, before)
+            except Exception:
+                pass
+        return True
+
+    def apply_filter_to_active(self, name, **kwargs):
+        if not self.document:
+            return False
+        layer = self.document.layers[self.document.active]
+        # Корректирующий слой: обновляем параметры, не трогая пиксели.
+        if getattr(layer, "kind", "raster") == "adjustment":
+            if name in ("brightness", "contrast", "saturation", "hue"):
+                p = dict(getattr(layer, "adjustment_params", {}) or {})
+                if "brightness" in kwargs:
+                    p["brightness"] = float(kwargs.get("brightness", p.get("brightness", 1.0)))
+                if "contrast" in kwargs:
+                    p["contrast"] = float(kwargs.get("contrast", p.get("contrast", 1.0)))
+                if "saturation" in kwargs:
+                    p["saturation"] = float(kwargs.get("saturation", p.get("saturation", 1.0)))
+                layer.adjustment_params = p
+                if not getattr(layer, "adjustment_type", ""):
+                    layer.adjustment_type = "brightness_contrast"
+                self.refresh()
+                return True
+            return False
+        from ..images.filters import apply_to_layer, adjust_layer
+        if name in ("brightness", "contrast", "saturation", "hue"):
+            params = {}
+            if "brightness" in kwargs:
+                params["brightness"] = kwargs.pop("brightness", 1.0)
+            if "contrast" in kwargs:
+                params["contrast"] = kwargs.pop("contrast", 1.0)
+            if "saturation" in kwargs:
+                params["saturation"] = kwargs.pop("saturation", 1.0)
+            res = adjust_layer(layer, **params)
+        else:
+            res = apply_to_layer(layer, name, **kwargs)
+        if res:
+            self.refresh()
+        return res
+
+    def set_layer_vector_mask(self, layer_index=None, path=None):
+        if not self.document:
+            return False
+        if layer_index is None:
+            layer_index = self.document.active
+        if not (0 <= layer_index < len(self.document.layers)):
+            return False
+        layer = self.document.layers[layer_index]
+        layer.vector_mask = path
+        self.refresh()
+        return True
