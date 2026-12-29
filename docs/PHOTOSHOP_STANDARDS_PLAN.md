@@ -158,7 +158,7 @@
 - ✅ Phase 1 — частично: options bar (`anna/ui/options_bar.py`), spring-loaded Space→Hand, X/D swap colors, brush cursor preview, контекстное меню выделения (modify).
 - ✅ Phase 2 — частично: combine выделений (add/subtract/intersect для rect/ellipse/lasso/poly-lasso/magic wand), expand/contract/border/feather; **Quick Mask (Q)** + **Save/Load selection** (именованные маски) добавлены.
 - ✅ Phase 3 — частично: brush cursor preview; **brush presets + dynamics (pressure/velocity/fade/tilt, spacing/roundness/angle/opacity/flow) реализованы** (brush.py, core/brush.py, tools_panel). Осталось: brush presets panel UX-полировка, eraser variants.
-- ✅ Phase 4 — частично: gradient types UI + реализация (linear/radial/angular/reflected/diamond). Gradient editor (стопы/второй цвет/reverse/повторение/пресеты) — НЕ сделан.
+- ✅ Phase 4 — частично: gradient types UI + реализация (linear/radial/angular/reflected/diamond). **Gradient editor (стопы/reverse/повторение/пресеты) реализован** (`gradient_dialog.py`, `core/gradient.py`); **pattern fill** (загрузка узора) реализован.
 - ✅ PSD — импорт/экспорт через psd-tools (io.py).
 - ✅ Phase 5 — частично: contour (узловой контур с замыканием/скруглением), pen, shape; **boolean ops реализованы** (`path_ops.py`), **direct/path selection реализованы** (`direct_select.py`).
 - ✅ Phase 3 (доп.) — sharpen, dodge/burn/sponge реализованы.

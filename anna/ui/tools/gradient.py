@@ -79,8 +79,8 @@ class GradientTool(Tool):
         canvas.update()
         event.accept()
 
-    def _apply_gradient(self, p1: QPoint, p2: QPoint) -> None:
-        """Линейный градиент от цвета кисти к прозрачному по всему слою."""
+    def _apply_gradient(self, p1, p2) -> None:
+        """Градиент (линейный/радиальный/...) от стопов (или fg->bg) с repeat/reverse/dither."""
         canvas = self.canvas
         if not canvas.document:
             return
@@ -98,11 +98,15 @@ class GradientTool(Tool):
         length2 = dx * dx + dy * dy
         if length2 < 1:
             return
+        import math
+        import numpy as np
+        from PIL import Image as PILImage
+        from anna.core.gradient import interpolate_color, apply_repeat
+
         ys, xs = np.mgrid[0:h, 0:w].astype(np.float64)
         gtype = getattr(canvas, "gradient_type", "linear")
         if gtype == "radial":
             t = np.sqrt((xs - x0) ** 2 + (ys - y0) ** 2) / math.sqrt(length2)
-            t = np.clip(t, 0.0, 1.0)
         elif gtype == "angular":
             base_angle = math.atan2(dy, dx)
             point_angle = np.arctan2(ys - y0, xs - x0)
@@ -117,20 +121,72 @@ class GradientTool(Tool):
             u = ((xs - x0) * dx + (ys - y0) * dy) / length
             v = ((xs - x0) * (-dy) + (ys - y0) * dx) / length
             t = (np.abs(u) + np.abs(v)) / length
-            t = np.clip(t, 0.0, 1.0)
         else:  # linear (default)
             t = ((xs - x0) * dx + (ys - y0) * dy) / length2
-            t = np.clip(t, 0.0, 1.0)
-        one_minus = 1.0 - t
-        cr = canvas.brush_color.red()
-        cg = canvas.brush_color.green()
-        cb = canvas.brush_color.blue()
-        r = (cr * one_minus).astype(np.uint8)
-        g = (cg * one_minus).astype(np.uint8)
-        b = (cb * one_minus).astype(np.uint8)
-        a = (255.0 * one_minus).astype(np.uint8)
 
-        # Уважаем выделение: вне выделения градиент не рисуем.
+        reverse = bool(getattr(canvas, "gradient_reverse", False))
+        if reverse:
+            t = 1.0 - t
+        repeat = getattr(canvas, "gradient_repeat", "none") or "none"
+        # map t into [0,1] per mode (vectorized)
+        if repeat == "none":
+            t = np.clip(t, 0.0, 1.0)
+        elif repeat == "repeat":
+            t = t - np.floor(t)
+            t = np.clip(t, 0.0, 1.0)
+        elif repeat == "reflect":
+            t = np.abs(((t % 2.0) + 2.0) % 2.0 - 1.0)
+            t = np.clip(t, 0.0, 1.0)
+
+        if getattr(canvas, "gradient_dither", False):
+            rng = np.random.default_rng(0)
+            t = t + (rng.random(t.shape) - 0.5) / 256.0
+            t = np.clip(t, 0.0, 1.0)
+
+        # stops
+        stops = getattr(canvas, "gradient_stops", None)
+        if stops is None:
+            fg = canvas.brush_color
+            bg = canvas.bg_color
+            stops = [(0.0, (fg.red(), fg.green(), fg.blue(), 255)),
+                     (1.0, (bg.red(), bg.green(), bg.blue(), 255))]
+        # normalize stops to list of (pos, (r,g,b,a))
+        norm_stops = []
+        for s in stops:
+            if hasattr(s, "pos") and hasattr(s, "color"):
+                norm_stops.append((float(s.pos), tuple(s.color)))
+            elif isinstance(s, dict):
+                c = s.get("color", [0, 0, 0, 255])
+                norm_stops.append((float(s.get("pos", 0.0)), tuple(c)))
+            elif isinstance(s, (tuple, list)):
+                norm_stops.append((float(s[0]), tuple(s[1])))
+        if not norm_stops:
+            norm_stops = [(0.0, (0, 0, 0, 255)), (1.0, (255, 255, 255, 255))]
+
+        positions = np.array(sorted(set(p for p, _ in norm_stops)), dtype=np.float64)
+        # build color arrays aligned with sorted unique positions; if duplicates, last wins
+        color_map = {}
+        for p, c in norm_stops:
+            color_map[p] = c
+        sp = sorted(color_map.keys())
+        positions = np.array(sp, dtype=np.float64)
+        colors = np.array([color_map[p] for p in sp], dtype=np.float64)  # (n,4)
+        if colors.shape[1] < 4:
+            pad = np.ones((colors.shape[0], 4 - colors.shape[1])) * 255
+            colors = np.hstack([colors, pad])
+
+        tflat = t.ravel()
+        r = np.interp(tflat, positions, colors[:, 0])
+        g = np.interp(tflat, positions, colors[:, 1])
+        b = np.interp(tflat, positions, colors[:, 2])
+        a = np.interp(tflat, positions, colors[:, 3])
+
+        r = r.reshape(t.shape).astype(np.uint8)
+        g = g.reshape(t.shape).astype(np.uint8)
+        b = b.reshape(t.shape).astype(np.uint8)
+        a = a.reshape(t.shape).astype(np.uint8)
+
+        # Уважаем выделение
         sel_mask = canvas._selection_mask_pil()
         if sel_mask is not None and sel_mask.getbbox() is not None:
             if sel_mask.size != (canvas.document.width, canvas.document.height):

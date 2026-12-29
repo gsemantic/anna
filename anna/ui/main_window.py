@@ -58,6 +58,7 @@ from .dock_manager import DockManager
 from .layers_panel import LayersPanel
 from .history_panel import HistoryPanel
 from .save_dialog import SaveOptionsDialog, ask_save_target
+from .gradient_dialog import GradientEditorDialog
 from .themes import get_theme, theme_names, register_theme, Theme
 from .tools_panel import ToolsPanel
 from .options_bar import OptionsBar
@@ -482,7 +483,8 @@ class MainWindow(QMainWindow):
         layers_menu.addAction("Слить видимые", self.layers.merge_visible, "Ctrl+Shift+E")
         layers_menu.addAction("Слить все", self.layers.merge_all, "Ctrl+Shift+M")
         layers_menu.addSeparator()
-        layers_menu.addAction("Удалить слой", self.layers.remove_layer)
+        layers_menu.addAction("Редактор градиента...", self._gradient_editor)
+        layers_menu.addAction("Градиент применить (инструмент)", lambda: self._set_tool("gradient"))
 
         # --- Фильтры ---
         filter_menu = mb.addMenu("Фильтр&ы")
@@ -768,6 +770,17 @@ class MainWindow(QMainWindow):
         canvas.apply_filter_to_active("contrast", contrast=val2)
         canvas._commit_history()
         canvas.refresh()
+
+    def _gradient_editor(self):
+        canvas = self._active_canvas()
+        if canvas is None:
+            return
+        from .gradient_dialog import GradientEditorDialog
+
+        dlg = GradientEditorDialog(self, canvas)
+        if dlg.exec():
+            canvas.refresh()
+            canvas.update()
 
     def _filter_saturation(self):
         canvas = self._active_canvas()

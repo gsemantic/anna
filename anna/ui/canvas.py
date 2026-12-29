@@ -108,6 +108,14 @@ class Canvas(QWidget):
         self.bg_color = QColor(255, 255, 255)
         self.brush_size = 8
         self.gradient_type: str = "linear"
+        # Градиент: стопы [(pos, (r,g,b,a))], None -> по умолчанию fg->bg
+        self.gradient_stops = None
+        self.gradient_reverse: bool = False
+        self.gradient_repeat: str = "none"  # none / repeat / reflect
+        self.gradient_dither: bool = False
+        # Узор для заливки (PIL RGBA) или None
+        self.paint_bucket_pattern = None
+        self.paint_bucket_use_pattern: bool = False
         self._brush_blur = 0
         # Параметры кисти (пресет)
         self.brush_spacing = 25

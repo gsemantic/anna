@@ -227,9 +227,17 @@ class PaintBucketTool(Tool):
                     event.accept()
                     return
         color = canvas.brush_color
-        fill = PILImage.new(
-            "RGBA", img.size, (color.red(), color.green(), color.blue(), 255)
-        )
+        if getattr(canvas, "paint_bucket_use_pattern", False) and getattr(canvas, "paint_bucket_pattern", None) is not None:
+            pat = canvas.paint_bucket_pattern.convert("RGBA")
+            # tile pattern to img size
+            fill = PILImage.new("RGBA", img.size)
+            for y in range(0, img.size[1], pat.size[1]):
+                for x in range(0, img.size[0], pat.size[0]):
+                    fill.paste(pat, (x, y))
+        else:
+            fill = PILImage.new(
+                "RGBA", img.size, (color.red(), color.green(), color.blue(), 255)
+            )
         img = img.copy()
         img.paste(fill, (0, 0), mask)
         layer.image = img

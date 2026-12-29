@@ -94,7 +94,7 @@ class OptionsBar(QWidget):
             mode.currentIndexChanged.connect(self._on_selection_mode)
             self._add(mode)
             self._add(QLabel("Shift — добавить, Alt — вычесть"))
-        elif tool in ("select_magic_wand", "paint_bucket"):
+        elif tool == "select_magic_wand":
             self._add(self._label("Порог:"))
             tol = QSlider(Qt.Horizontal)
             tol.setRange(0, 100)
@@ -105,6 +105,24 @@ class OptionsBar(QWidget):
             lbl = QLabel(str(getattr(canvas, "magic_tolerance", 32)))
             tol.valueChanged.connect(lambda v, l=lbl: l.setText(str(v)))
             self._add(lbl)
+        elif tool == "paint_bucket":
+            self._add(self._label("Порог:"))
+            tol = QSlider(Qt.Horizontal)
+            tol.setRange(0, 100)
+            tol.setValue(getattr(canvas, "magic_tolerance", 32))
+            tol.setMinimumWidth(160)
+            tol.valueChanged.connect(lambda v: self._set("magic_tolerance", v))
+            self._add(tol)
+            lbl = QLabel(str(getattr(canvas, "magic_tolerance", 32)))
+            tol.valueChanged.connect(lambda v, l=lbl: l.setText(str(v)))
+            self._add(lbl)
+            use_pat = QCheckBox("Узор")
+            use_pat.setChecked(getattr(canvas, "paint_bucket_use_pattern", False))
+            use_pat.toggled.connect(lambda v: setattr(canvas, "paint_bucket_use_pattern", v))
+            self._add(use_pat)
+            load_btn = QPushButton("Загрузить узор...")
+            load_btn.clicked.connect(self._load_pattern)
+            self._add(load_btn)
         elif tool == "gradient":
             self._add(self._label("Тип:"))
             gtype = QComboBox()
@@ -116,6 +134,9 @@ class OptionsBar(QWidget):
                 lambda i: setattr(canvas, "gradient_type", gtype_map[i])
             )
             self._add(gtype)
+            btn = QPushButton("Редактор...")
+            btn.clicked.connect(lambda: self._open_gradient_editor())
+            self._add(btn)
             self._add(QLabel("Перетащите для применения"))
         elif tool.startswith("shape_") or tool == "shape":
             self._add(self._label("Обводка:"))
@@ -157,8 +178,32 @@ class OptionsBar(QWidget):
                 tools.tolerance_slider.setValue(value)
                 tools.tolerance_slider.blockSignals(False)
 
-    def _on_selection_mode(self, idx: int) -> None:
+    def _open_gradient_editor(self) -> None:
         canvas = self._canvas
+        if canvas is None:
+            return
+        from .gradient_dialog import GradientEditorDialog
+
+        dlg = GradientEditorDialog(self, canvas)
+        if dlg.exec():
+            canvas.refresh()
+            canvas.update()
+
+    def _load_pattern(self) -> None:
+        canvas = self._canvas
+        if canvas is None:
+            return
+        from PySide6.QtWidgets import QFileDialog
+        path, _ = QFileDialog.getOpenFileName(self, "Узор", "", "Изображения (*.png *.jpg *.jpeg *.bmp)")
+        if not path:
+            return
+        try:
+            from PIL import Image as PILImage
+            img = PILImage.open(path).convert("RGBA")
+            canvas.paint_bucket_pattern = img
+            canvas.paint_bucket_use_pattern = True
+        except Exception:
+            pass
         if canvas is None:
             return
         modes = ["new", "add", "subtract", "intersect"]
