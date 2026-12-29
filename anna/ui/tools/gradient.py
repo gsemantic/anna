@@ -85,6 +85,8 @@ class GradientTool(Tool):
         if not canvas.document:
             return
         layer = canvas.document.layers[canvas.document.active]
+        if getattr(layer, "image", None) is None:
+            return
         base = layer.image.convert("RGBA")
         w, h = base.size
         x0 = p1.x() - layer.x
@@ -97,8 +99,28 @@ class GradientTool(Tool):
         if length2 < 1:
             return
         ys, xs = np.mgrid[0:h, 0:w].astype(np.float64)
-        t = ((xs - x0) * dx + (ys - y0) * dy) / length2
-        t = np.clip(t, 0.0, 1.0)
+        gtype = getattr(canvas, "gradient_type", "linear")
+        if gtype == "radial":
+            t = np.sqrt((xs - x0) ** 2 + (ys - y0) ** 2) / math.sqrt(length2)
+            t = np.clip(t, 0.0, 1.0)
+        elif gtype == "angular":
+            base_angle = math.atan2(dy, dx)
+            point_angle = np.arctan2(ys - y0, xs - x0)
+            diff = point_angle - base_angle
+            t = ((diff + math.pi) % (2.0 * math.pi)) / (2.0 * math.pi)
+        elif gtype == "reflected":
+            proj = ((xs - x0) * dx + (ys - y0) * dy) / length2
+            proj = np.clip(proj, 0.0, 1.0)
+            t = np.abs(2.0 * proj - 1.0)
+        elif gtype == "diamond":
+            length = math.sqrt(length2)
+            u = ((xs - x0) * dx + (ys - y0) * dy) / length
+            v = ((xs - x0) * (-dy) + (ys - y0) * dx) / length
+            t = (np.abs(u) + np.abs(v)) / length
+            t = np.clip(t, 0.0, 1.0)
+        else:  # linear (default)
+            t = ((xs - x0) * dx + (ys - y0) * dy) / length2
+            t = np.clip(t, 0.0, 1.0)
         one_minus = 1.0 - t
         cr = canvas.brush_color.red()
         cg = canvas.brush_color.green()

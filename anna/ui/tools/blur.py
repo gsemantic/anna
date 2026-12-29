@@ -85,6 +85,8 @@ class BlurTool(Tool):
         if not canvas.document:
             return
         layer = canvas.document.layers[canvas.document.active]
+        if getattr(layer, "image", None) is None:
+            return
         img = layer.image.convert("RGBA")
         lx0 = max(0, p0.x() - layer.x - canvas.brush_size)
         ly0 = max(0, p0.y() - layer.y - canvas.brush_size)

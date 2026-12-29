@@ -92,6 +92,8 @@ class PenTool(Tool):
             canvas._commit_history()
             return
         canvas._begin_history("Перо")
+        if getattr(layer, "image", None) is None:
+            return
         img = layer.image.convert("RGBA")
         qimg = QImage(
             img.tobytes("raw", "RGBA"), img.width, img.height, QImage.Format_RGBA8888

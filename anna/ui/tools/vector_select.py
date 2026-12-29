@@ -74,10 +74,21 @@ class VectorSelectTool(Tool):
             event.accept()
             return
         if obj.kind == "text":
-            text, ok = QInputDialog.getText(canvas, "Текст", "Изменить текст:", text=obj.text)
-            if ok and text:
+            # Двойной клик: редактирование на холсте (если возможно) + форматирование
+            if event.type() if hasattr(event, "type") else 0:
+                pass
+            # Попробуем overlay-редактор; форматирование — через контекстное меню
+            if not getattr(obj, "text_vertical", False) and getattr(obj, "text_path", None) is None:
+                canvas.begin_text_edit(li, obj)
+            else:
                 canvas._begin_history("Текст")
-                obj.text = text
+                try:
+                    from ..text_dialog import TextFormatDialog
+                    dlg = TextFormatDialog(canvas, obj)
+                    if dlg.exec() == dlg.DialogCode.Accepted:
+                        dlg.apply_to(obj)
+                except Exception:
+                    pass
                 canvas.refresh()
                 canvas._commit_history()
             event.accept()

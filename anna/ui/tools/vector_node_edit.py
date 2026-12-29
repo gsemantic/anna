@@ -8,8 +8,8 @@ from PySide6.QtGui import QPen, QColor, QPainter
 from .base import Tool
 from ...utils.logger import ui_event
 
-NODE_HIT = 6
-HANDLE_HIT = 5
+NODE_HIT_SCREEN = 10
+HANDLE_HIT_SCREEN = 7
 
 
 class VectorNodeEditTool(Tool):
@@ -61,18 +61,24 @@ class VectorNodeEditTool(Tool):
         if event.button() != Qt.LeftButton:
             return
         pos = canvas._to_image_pos(event.position().toPoint())
-        # Если объект не выбран — попробуем выбрать верхний объект под курсором
-        if canvas._selected_vector_layer_idx < 0 or canvas._selected_vector_obj_id == "":
-            try:
-                from .vector_select import VectorSelectTool
-                vs = VectorSelectTool(canvas)
-                hit = vs._hit(pos)
-                if hit is not None:
-                    li, o = hit
+        z = max(0.01, float(getattr(canvas, "_zoom", 1.0) or 1.0))
+        node_hit = max(4, int(round(NODE_HIT_SCREEN / z)))
+        handle_hit = max(3, int(round(HANDLE_HIT_SCREEN / z)))
+        # Выбор объекта под курсором: если ни один не выбран ИЛИ курсор над
+        # другим объектом — переключаемся на него (чтобы можно было переходить
+        # от контура к контуру на одном векторном слое).
+        try:
+            from .vector_select import VectorSelectTool
+            vs = VectorSelectTool(canvas)
+            hit = vs._hit(pos)
+            if hit is not None:
+                li, o = hit
+                if not (li == canvas._selected_vector_layer_idx and o.id == canvas._selected_vector_obj_id):
                     canvas._selected_vector_layer_idx = li
                     canvas._selected_vector_obj_id = o.id
-            except Exception:
-                pass
+                    ui_event("vector.node_edit", action="select_obj", layer=li, obj=o.id)
+        except Exception:
+            pass
         layer, obj = self._current_obj()
         if obj is None:
             ui_event("vector.node_edit", status="no_object")
@@ -88,32 +94,60 @@ class VectorNodeEditTool(Tool):
         for i, node in enumerate(obj.nodes):
             if node.in_handle is not None:
                 hp = node.pos + node.in_handle
-                if (hp.x() - lx) ** 2 + (hp.y() - ly) ** 2 <= HANDLE_HIT ** 2:
+                if (hp.x() - lx) ** 2 + (hp.y() - ly) ** 2 <= handle_hit ** 2:
                     self._dragging_handle = ("in", i)
+                    if not (event.modifiers() & Qt.ShiftModifier):
+                        for n in obj.nodes:
+                            n.selected = False
+                    obj.nodes[i].selected = True
+                    if i == 0 and len(obj.nodes) > 1 and obj.nodes[-1].pos == obj.nodes[i].pos:
+                        obj.nodes[-1].selected = True
+                    if i == len(obj.nodes) - 1 and len(obj.nodes) > 1 and obj.nodes[0].pos == obj.nodes[i].pos:
+                        obj.nodes[0].selected = True
+                    ui_event("vector.node_edit", action="handle", node=i, kind="in")
+                    canvas.update()
                     canvas._begin_history("Узел")
                     event.accept()
                     return
             if node.out_handle is not None:
                 hp = node.pos + node.out_handle
-                if (hp.x() - lx) ** 2 + (hp.y() - ly) ** 2 <= HANDLE_HIT ** 2:
+                if (hp.x() - lx) ** 2 + (hp.y() - ly) ** 2 <= handle_hit ** 2:
                     self._dragging_handle = ("out", i)
+                    if not (event.modifiers() & Qt.ShiftModifier):
+                        for n in obj.nodes:
+                            n.selected = False
+                    obj.nodes[i].selected = True
+                    if i == 0 and len(obj.nodes) > 1 and obj.nodes[-1].pos == obj.nodes[i].pos:
+                        obj.nodes[-1].selected = True
+                    if i == len(obj.nodes) - 1 and len(obj.nodes) > 1 and obj.nodes[0].pos == obj.nodes[i].pos:
+                        obj.nodes[0].selected = True
+                    ui_event("vector.node_edit", action="handle", node=i, kind="out")
+                    canvas.update()
                     canvas._begin_history("Узел")
                     event.accept()
                     return
         # hit node
         for i, node in enumerate(obj.nodes):
-            if (node.pos.x() - lx) ** 2 + (node.pos.y() - ly) ** 2 <= NODE_HIT ** 2:
+            if (node.pos.x() - lx) ** 2 + (node.pos.y() - ly) ** 2 <= node_hit ** 2:
                 if not (event.modifiers() & Qt.ShiftModifier):
                     for n in obj.nodes:
                         n.selected = False
                 node.selected = True
+                if i == 0 and len(obj.nodes) > 1 and obj.nodes[-1].pos == node.pos:
+                    obj.nodes[-1].selected = True
+                if i == len(obj.nodes) - 1 and len(obj.nodes) > 1 and obj.nodes[0].pos == node.pos:
+                    obj.nodes[0].selected = True
                 self._dragging_node = i
-                self._drag_offset = QPointF(lx - node.pos.x(), ly - node.pos.y())
-                # если перетаскиваем первый узел замкнутого контура —
-                # двигаем и последний (совпадающий) узел, чтобы контур остался замкнутым
                 self._drag_peers = []
                 if i == 0 and len(obj.nodes) > 1 and obj.nodes[-1].pos == node.pos:
                     self._drag_peers.append(len(obj.nodes) - 1)
+                if i == len(obj.nodes) - 1 and len(obj.nodes) > 1 and obj.nodes[0].pos == node.pos:
+                    self._drag_peers.append(0)
+                ui_event("vector.node_edit", action="node", node=i)
+                canvas.update()
+                self._drag_offset = QPointF(lx - node.pos.x(), ly - node.pos.y())
+                # если перетаскиваем первый узел замкнутого контура —
+                # двигаем и последний (совпадающий) узел, чтобы контур остался замкнутым
                 canvas._begin_history("Узел")
                 canvas.update()
                 event.accept()
@@ -122,6 +156,69 @@ class VectorNodeEditTool(Tool):
         if not (event.modifiers() & Qt.ShiftModifier):
             for n in obj.nodes:
                 n.selected = False
+        ui_event("vector.node_edit", action="deselect")
+        canvas.update()
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event):
+        """Двойной клик — явно выделить узел под курсором.
+
+        Делает поведение активации однозначным: и одиночный клик, и двойной
+        выделяют узел (жёлтым). Двойной клик не начинает перетаскивание.
+        """
+        canvas = self.canvas
+        if event.button() != Qt.LeftButton:
+            event.accept()
+            return
+        pos = canvas._to_image_pos(event.position().toPoint())
+        try:
+            from .vector_select import VectorSelectTool
+            vs = VectorSelectTool(canvas)
+            hit = vs._hit(pos)
+            if hit is not None:
+                li, o = hit
+                canvas._selected_vector_layer_idx = li
+                canvas._selected_vector_obj_id = o.id
+        except Exception:
+            pass
+        layer, obj = self._current_obj()
+        if obj is None or obj.nodes is None:
+            canvas.update()
+            event.accept()
+            return
+        z = max(0.01, float(getattr(canvas, "_zoom", 1.0) or 1.0))
+        node_hit = max(4, int(round(NODE_HIT_SCREEN / z)))
+        handle_hit = max(3, int(round(HANDLE_HIT_SCREEN / z)))
+        lx = pos.x() - layer.x
+        ly = pos.y() - layer.y
+        hit_node = -1
+        for i, node in enumerate(obj.nodes):
+            if node.in_handle is not None:
+                hp = node.pos + node.in_handle
+                if (hp.x() - lx) ** 2 + (hp.y() - ly) ** 2 <= handle_hit ** 2:
+                    hit_node = i
+                    break
+            if node.out_handle is not None:
+                hp = node.pos + node.out_handle
+                if (hp.x() - lx) ** 2 + (hp.y() - ly) ** 2 <= handle_hit ** 2:
+                    hit_node = i
+                    break
+        if hit_node < 0:
+            for i, node in enumerate(obj.nodes):
+                if (node.pos.x() - lx) ** 2 + (node.pos.y() - ly) ** 2 <= node_hit ** 2:
+                    hit_node = i
+                    break
+        if hit_node >= 0:
+            if not (event.modifiers() & Qt.ShiftModifier):
+                for n in obj.nodes:
+                    n.selected = False
+            obj.nodes[hit_node].selected = True
+            ui_event("vector.node_edit", action="activate", node=hit_node)
+        else:
+            if not (event.modifiers() & Qt.ShiftModifier):
+                for n in obj.nodes:
+                    n.selected = False
+            ui_event("vector.node_edit", action="deselect")
         canvas.update()
         event.accept()
 
@@ -227,14 +324,18 @@ class VectorNodeEditTool(Tool):
             if node.out_handle is not None:
                 hp = node.pos + node.out_handle
                 painter.drawLine(to_screen(node.pos), to_screen(hp))
-        # nodes
-        for node in obj.nodes:
-            r = 4
-            sc = to_screen(node.pos)
-            color = QColor(255, 255, 0) if node.selected else QColor(0, 200, 255)
-            painter.setPen(QPen(color, 1.5))
-            painter.setBrush(color)
-            painter.drawRect(sc.x() - r, sc.y() - r, 2 * r, 2 * r)
+        # nodes: сначала невыделенные, потом выделенные — чтобы жёлтый
+        # узел всегда был поверх синего "близнеца" замыкания
+        for selected_flag in (False, True):
+            for node in obj.nodes:
+                if bool(node.selected) != selected_flag:
+                    continue
+                r = 4
+                sc = to_screen(node.pos)
+                color = QColor(255, 255, 0) if node.selected else QColor(0, 200, 255)
+                painter.setPen(QPen(color, 1.5))
+                painter.setBrush(color)
+                painter.drawRect(sc.x() - r, sc.y() - r, 2 * r, 2 * r)
         # handles circles
         painter.setPen(QPen(QColor(255, 200, 0), 1.5))
         painter.setBrush(QColor(255, 200, 0))

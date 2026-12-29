@@ -76,6 +76,38 @@ class MagicWandTool(Tool):
         canvas = self.canvas
         if not canvas.document:
             return
+        # Эффективный режим по модификаторам.
+        try:
+            mods = event.modifiers()
+        except Exception:
+            mods = Qt.NoModifier
+        if not isinstance(mods, (int,)):
+            # Mock in tests returns a Mock object — treat as no modifiers.
+            try:
+                mods = int(mods)
+            except Exception:
+                mods = Qt.NoModifier
+        if (mods & Qt.ShiftModifier) and (mods & Qt.AltModifier):
+            effective = "intersect"
+        elif mods & Qt.ShiftModifier:
+            effective = "add"
+        elif mods & Qt.AltModifier:
+            effective = "subtract"
+        else:
+            effective = getattr(canvas, "_selection_mode", "new")
+        prev_mode = None
+        if effective != getattr(canvas, "_selection_mode", "new"):
+            prev_mode = getattr(canvas, "_selection_mode", "new")
+        saved_path = None
+        saved_mask = None
+        if effective != "new":
+            if canvas.selection_path is not None:
+                saved_path = QPainterPath(canvas.selection_path)
+            elif canvas.selection is not None and not canvas.selection.isNull():
+                p = QPainterPath()
+                p.addRect(QRectF(canvas.selection))
+                saved_path = p
+            saved_mask = canvas._selection_mask_pil() if hasattr(canvas, "_selection_mask_pil") else canvas._selection_mask
         pos = canvas._to_image_pos(event.position().toPoint())
         flat = canvas.document.flattened().convert("RGBA")
         if not (0 <= pos.x() < flat.width and 0 <= pos.y() < flat.height):
@@ -88,17 +120,67 @@ class MagicWandTool(Tool):
         bbox = mask.getbbox()
         if bbox is None:
             canvas._selection_mask = None
+            if prev_mode is not None:
+                canvas._selection_mode = prev_mode
             return
-        canvas.selection = QRect(
+        new_selection = QRect(
             bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1]
         )
-        path = mask_to_path(mask)
-        if path is not None:
-            canvas.selection_path = path
+        new_path = mask_to_path(mask)
+        if new_path is None:
+            new_path = QPainterPath()
+            new_path.addRect(QRectF(new_selection))
+        if saved_path is None:
+            canvas.selection = new_selection
+            canvas.selection_path = new_path if new_path is not None else None
+            canvas._selection_mask = mask
+            canvas.update()
+            if prev_mode is not None:
+                canvas._selection_mode = prev_mode
+            event.accept()
+            return
+        # Объединение
+        import numpy as np
+        if effective == "add":
+            combined_path = QPainterPath(saved_path).united(new_path)
+            if saved_mask is not None and saved_mask.size == mask.size:
+                sa = np.asarray(saved_mask, dtype=np.uint8)
+                na = np.asarray(mask, dtype=np.uint8)
+                combined_arr = np.where((sa > 0) | (na > 0), 255, 0).astype(np.uint8)
+                combined_mask = PILImage.fromarray(combined_arr, "L")
+            else:
+                combined_mask = mask
+        elif effective == "subtract":
+            combined_path = QPainterPath(saved_path).subtracted(new_path)
+            if saved_mask is not None and saved_mask.size == mask.size:
+                sa = np.asarray(saved_mask, dtype=np.uint8)
+                na = np.asarray(mask, dtype=np.uint8)
+                combined_arr = np.where((sa > 0) & (na == 0), 255, 0).astype(np.uint8)
+                combined_mask = PILImage.fromarray(combined_arr, "L")
+            else:
+                combined_mask = saved_mask
+        elif effective == "intersect":
+            combined_path = QPainterPath(saved_path).intersected(new_path)
+            if saved_mask is not None and saved_mask.size == mask.size:
+                sa = np.asarray(saved_mask, dtype=np.uint8)
+                na = np.asarray(mask, dtype=np.uint8)
+                combined_arr = np.where((sa > 0) & (na > 0), 255, 0).astype(np.uint8)
+                combined_mask = PILImage.fromarray(combined_arr, "L")
+            else:
+                combined_mask = mask
         else:
-            canvas.selection_path = None
-        canvas._selection_mask = mask
+            combined_path = new_path
+            combined_mask = mask
+        if combined_path is None or combined_path.isEmpty():
+            canvas.clear_selection()
+        else:
+            canvas.selection_path = combined_path
+            br = combined_path.boundingRect().toRect()
+            canvas.selection = canvas._clamp_rect(br)
+            canvas._selection_mask = combined_mask
         canvas.update()
+        if prev_mode is not None:
+            canvas._selection_mode = prev_mode
         event.accept()
 
 
@@ -114,6 +196,8 @@ class PaintBucketTool(Tool):
         pos = canvas._to_image_pos(event.position().toPoint())
         canvas._begin_history("Заливка")
         layer = canvas.document.layers[canvas.document.active]
+        if getattr(layer, "image", None) is None:
+            return
         img = layer.image.convert("RGBA")
         lx, ly = pos.x() - layer.x, pos.y() - layer.y
         if not (0 <= lx < img.width and 0 <= ly < img.height):

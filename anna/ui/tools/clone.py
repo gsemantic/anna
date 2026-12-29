@@ -80,6 +80,8 @@ class CloneTool(Tool):
         if not canvas.document:
             return
         layer = canvas.document.layers[canvas.document.active]
+        if getattr(layer, "image", None) is None:
+            return
         img = layer.image.convert("RGBA")
         r = max(4, canvas.brush_size)
         sx0, sy0 = src.x() - layer.x - r, src.y() - layer.y - r

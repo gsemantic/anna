@@ -25,6 +25,7 @@ class _BaseSelectTool(Tool):
         self._sel_end: QPoint | None = None
         self._sel_moved = False
         self._sel_press_screen: QPoint | None = None
+        self._prev_selection_mode: str | None = None
 
     def activate(self) -> None:
         canvas = self.canvas
@@ -43,8 +44,35 @@ class _BaseSelectTool(Tool):
         if event.button() != Qt.LeftButton:
             return
         canvas = self.canvas
+        # Эффективный режим по модификаторам (Photoshop): Shift — add,
+        # Alt — subtract, Shift+Alt — intersect. Иначе — сохранённый.
+        try:
+            mods = event.modifiers()
+        except Exception:
+            mods = Qt.NoModifier
+        if not isinstance(mods, (int,)):
+            # Mock in tests returns a Mock object — treat as no modifiers.
+            try:
+                mods = int(mods)
+            except Exception:
+                mods = Qt.NoModifier
+        if (mods & Qt.ShiftModifier) and (mods & Qt.AltModifier):
+            effective = "intersect"
+        elif mods & Qt.ShiftModifier:
+            effective = "add"
+        elif mods & Qt.AltModifier:
+            effective = "subtract"
+        else:
+            effective = getattr(canvas, "_selection_mode", "new")
+        # Запоминаем предыдущее предпочтение, чтобы восстановить после операции.
+        if effective != getattr(canvas, "_selection_mode", "new"):
+            self._prev_selection_mode = getattr(canvas, "_selection_mode", "new")
+        else:
+            self._prev_selection_mode = None
+        canvas._selection_mode = effective
         pos = canvas._to_image_pos(event.position().toPoint())
         self._save_previous_selection(event)
+        self._selecting = True
         self._selecting = True
         canvas._selecting = True
         self._sel_moved = False
@@ -88,6 +116,38 @@ class _BaseSelectTool(Tool):
         self._selecting = False
         canvas._selecting = False
         self._sel_press_screen = None
+        # Combine with previous selection according to _selection_mode
+        mode = getattr(canvas, "_selection_mode", "new")
+        saved = getattr(canvas, "_saved_selection_path", None)
+        new_path = canvas.selection_path
+        new_rect = canvas.selection
+        if mode != "new" and saved is not None:
+            # Build path for new selection
+            if new_path is None and new_rect is not None and not new_rect.isNull():
+                np_ = QPainterPath()
+                np_.addRect(QRectF(new_rect))
+                new_path = np_
+            if new_path is not None:
+                if mode == "add":
+                    combined = QPainterPath(saved)
+                    combined = combined.united(new_path)
+                elif mode == "subtract":
+                    combined = QPainterPath(saved)
+                    combined = combined.subtracted(new_path)
+                elif mode == "intersect":
+                    combined = QPainterPath(saved)
+                    combined = combined.intersected(new_path)
+                else:
+                    combined = new_path
+                canvas.selection_path = combined
+                br = combined.boundingRect().toRect()
+                canvas.selection = canvas._clamp_rect(br)
+        canvas._saved_selection_path = None
+        # Восстановить предпочтённый режим выделения, если он был изменён модификаторами.
+        prev = getattr(self, "_prev_selection_mode", None)
+        if prev is not None:
+            canvas._selection_mode = prev
+        self._prev_selection_mode = None
         event.accept()
 
     def _save_previous_selection(self, event) -> None:
@@ -248,9 +308,22 @@ class SelectLassoTool(_BaseSelectTool):
         self.canvas._lasso_points = []
 
     def mousePressEvent(self, event) -> None:
-        self._points = [self.canvas._to_image_pos(event.position().toPoint())]
-        self.canvas._lasso_points = list(self._points)
-        self.canvas.update()
+        canvas = self.canvas
+        mode = getattr(canvas, "_selection_mode", "new")
+        if mode == "new":
+            canvas._save_selection_path()
+        else:
+            if canvas.selection_path is not None:
+                canvas._saved_selection_path = QPainterPath(canvas.selection_path)
+            elif canvas.selection is not None and not canvas.selection.isNull():
+                path = QPainterPath()
+                path.addRect(QRectF(canvas.selection))
+                canvas._saved_selection_path = path
+            else:
+                canvas._saved_selection_path = None
+        self._points = [canvas._to_image_pos(event.position().toPoint())]
+        canvas._lasso_points = list(self._points)
+        canvas.update()
         event.accept()
 
     def mouseMoveEvent(self, event) -> None:
@@ -283,6 +356,28 @@ class SelectLassoTool(_BaseSelectTool):
         # boundingRect для selection
         br = path.boundingRect().toRect()
         canvas.selection = canvas._clamp_rect(br)
+        # Режимы выделения: объединяем с предыдущим, если есть.
+        mode = getattr(canvas, "_selection_mode", "new")
+        saved = getattr(canvas, "_saved_selection_path", None)
+        if mode != "new" and saved is not None:
+            new_path = canvas.selection_path
+            if new_path is None:
+                new_path = path
+            if mode == "add":
+                combined = QPainterPath(saved).united(new_path)
+            elif mode == "subtract":
+                combined = QPainterPath(saved).subtracted(new_path)
+            elif mode == "intersect":
+                combined = QPainterPath(saved).intersected(new_path)
+            else:
+                combined = new_path
+            canvas.selection_path = combined
+            if combined is not None and not combined.isEmpty():
+                canvas.selection = canvas._clamp_rect(combined.boundingRect().toRect())
+            else:
+                canvas.selection = None
+                canvas.selection_path = None
+        canvas._saved_selection_path = None
         self._points = []
         canvas._lasso_points = []
         canvas.update()
@@ -308,7 +403,22 @@ class SelectPolyLassoTool(_BaseSelectTool):
         self.canvas._poly_points = []
 
     def mousePressEvent(self, event) -> None:
-        pos = self.canvas._to_image_pos(event.position().toPoint())
+        canvas = self.canvas
+        pos = canvas._to_image_pos(event.position().toPoint())
+        if not self._points:
+            # Начало нового контура — сохраняем предыдущее выделение для режимов.
+            mode = getattr(canvas, "_selection_mode", "new")
+            if mode == "new":
+                canvas._save_selection_path()
+            else:
+                if canvas.selection_path is not None:
+                    canvas._saved_selection_path = QPainterPath(canvas.selection_path)
+                elif canvas.selection is not None and not canvas.selection.isNull():
+                    path = QPainterPath()
+                    path.addRect(QRectF(canvas.selection))
+                    canvas._saved_selection_path = path
+                else:
+                    canvas._saved_selection_path = None
         if self._points:
             first = self._points[0]
             if (
@@ -320,8 +430,8 @@ class SelectPolyLassoTool(_BaseSelectTool):
                 event.accept()
                 return
         self._points.append(pos)
-        self.canvas._poly_points = list(self._points)
-        self.canvas.update()
+        canvas._poly_points = list(self._points)
+        canvas.update()
         event.accept()
 
     def mouseMoveEvent(self, event) -> None:
@@ -349,8 +459,28 @@ class SelectPolyLassoTool(_BaseSelectTool):
         canvas.selection_path = path
         br = path.boundingRect().toRect()
         canvas.selection = canvas._clamp_rect(br)
+        # Режимы выделения: объединяем с предыдущим, если есть.
+        mode = getattr(canvas, "_selection_mode", "new")
+        saved = getattr(canvas, "_saved_selection_path", None)
+        if mode != "new" and saved is not None:
+            new_path = canvas.selection_path or path
+            if mode == "add":
+                combined = QPainterPath(saved).united(new_path)
+            elif mode == "subtract":
+                combined = QPainterPath(saved).subtracted(new_path)
+            elif mode == "intersect":
+                combined = QPainterPath(saved).intersected(new_path)
+            else:
+                combined = new_path
+            canvas.selection_path = combined
+            if combined is not None and not combined.isEmpty():
+                canvas.selection = canvas._clamp_rect(combined.boundingRect().toRect())
+            else:
+                canvas.selection = None
+                canvas.selection_path = None
+        canvas._saved_selection_path = None
         self._points = []
-        canvas._lasso_points = []
+        canvas._poly_points = []
         canvas.update()
 
     def keyPressEvent(self, event) -> None:
