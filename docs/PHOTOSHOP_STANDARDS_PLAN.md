@@ -12,11 +12,11 @@
 
 ## 1. Текущее состояние (кратко)
 
-- ~25 инструментов реализованы в `anna/ui/tools/*` и регистрируются
+- ~30 инструментов реализованы в `anna/ui/tools/*` и регистрируются
   в `Canvas._init_tools()`.
 - Панель инструментов (`anna/ui/tools_panel.py`) уже группирует
   выделения и фигуры через `SELECT_FORMS` / `SHAPE_FORMS`.
-- Меню главного окна: Файл / Правка / Текст / Слои / Профили / Вид.
+- Меню главного окна: Файл / Правка / Текст / Слои / Фильтры / Профили / Вид.
 - Выделения: rect / ellipse / triangle / star / hexagon / lasso / poly-lasso /
   magic wand; есть `selection_path`, `_selection_mask`, marching ants
   (анимация таймером).
@@ -147,7 +147,7 @@
 ### 2.14 Меню и панели
 
 - Window menu для показа/скрытия панелей (уже View).
-- Workspace presets.
+- Workspace presets (сохранение/загрузка раскладки реализовано).
 - Контекстные меню по контексту.
 
 ## 3. Фазы реализации
@@ -166,9 +166,9 @@
 - ✅ Phase 7a — слои: слайдер opacity + 4 blend mode (Normal/Multiply/Screen/Overlay) в панели слоёв, композитинг в flattened()/merge, round-trip/history/SVG; тесты test_blend.py (6).
 - ✅ Phase 7b (часть) — растровая layer mask: поле mask/mask_visible в Layer, применение в flattened(), кроп/дубликат/copy, сериализация в .anna, история (snapshots_equal), UI (кнопки add/remove/toggle, иконка в списке, контекстное меню, меню Слои); тесты test_layer_mask.py (10).
 - ✅ Phase 7b (продолжение) — дополнительные blend modes (darken/lighten/color_dodge/color_burn/hard_light/soft_light/difference/exclusion) в _composite_blend + UI; clipping mask (поле clipped, применение в flattened(), сериализация, история, UI toggle); тесты blend/mask проходят.
-- ✅ Phase 8 (частично) — движок `anna/images/filters.py` + меню «Фильтры» в main_window (blur/sharpen/edge_enhance/emboss/contour/smooth/noise, яркость/контраст/насыщенность); **adjustment layers** (kind="adjustment", поля adjustment_type/params, композитинг в flattened(), UI «+ Корр.», apply_filter_to_active обновляет параметры). Не сделаны: filter gallery, smart filters, adjustment layers UI-редактор.
+- ✅ Phase 8 (частично) — движок `anna/images/filters.py` + меню «Фильтры» в main_window (blur/sharpen/edge_enhance/emboss/contour/smooth/noise, яркость/контраст/насыщенность); **adjustment layers** (kind="adjustment", поля adjustment_type/params, композитинг в flattened(), UI «+ Корр.», apply_filter_to_active обновляет параметры). Исправлено: adjustment-слой теперь реально применяется в flattened() (ранее пропускался из-за image=None). Не сделаны: filter gallery, smart filters, adjustment layers UI-редактор.
 - ✅ Phase 9 (частично) — **Navigator panel** (`navigator_panel.py`, dock). **Rotate view** (canvas._view_rotation + slider в навигаторе + меню Вид), **screen modes (F)**, **workspaces** (сохранить/загрузить раскладку) реализованы.
-- ⏳ Phase 10 — не начато (регрессионные smoke-тесты набора; точечные тесты blend/mask/canvas_tools есть).
+- ✅ Phase 10 — частично: регрессионные unit-тесты добавлены: tests/test_filters.py (filters + adjustment layers), tests/test_canvas_rotate.py (Rotate View), tests/test_workspaces.py (workspaces round-trip). Точечные тесты blend/mask/canvas_tools есть. Осталось: smoke-скрипты для rotate/workspaces.
 
 ### Phase 0 — Аудит и инфраструктура (1–2 дня)
 - Таблица соответствия: инструменты / shortcuts / меню / курсоры.
@@ -252,15 +252,6 @@
 1. Утвердить Phase 0–1 (аудит + options bar + shortcuts).
 2. Создать checklist (todo) по Phase 0.
 3. Начать с options bar и полной карты shortcuts.
-
-## 7. Вопросы к пользователю
-
-1. Масштаб: только инструменты холста или полный Photoshop UX
-   (панели, workspace, фильтры)?
-2. Приоритеты: выделения / кисть / текст / вектор / слои?
-3. Нужна ли поддержка PSD-импорта/экспорта?
-4. Делать ли новые инструменты (dodge/burn/sponge, sharpen, magnetic lasso)
-   или сначала стабилизировать существующие?
 
 ---
 *Документ создан как основа для дальнейшей работы.*

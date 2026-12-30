@@ -101,6 +101,20 @@ class ImageDocument:
         for layer in self.layers:
             if not layer.visible:
                 continue
+            # Корректирующий слой: применяем цветокоррекцию к базе (нижние слои).
+            if getattr(layer, "kind", "raster") == "adjustment" and getattr(layer, "adjustment_type", ""):
+                params = getattr(layer, "adjustment_params", {}) or {}
+                try:
+                    from PIL import ImageEnhance
+                    if "brightness" in params:
+                        base = ImageEnhance.Brightness(base).enhance(float(params["brightness"]))
+                    if "contrast" in params:
+                        base = ImageEnhance.Contrast(base).enhance(float(params["contrast"]))
+                    if "saturation" in params:
+                        base = ImageEnhance.Color(base).enhance(float(params["saturation"]))
+                except Exception:
+                    pass
+                continue
             if layer.kind == "vector":
                 img = render_vector_layer(layer, self.width, self.height)
             else:
@@ -150,20 +164,6 @@ class ImageDocument:
                     img.putalpha(ImageChops.multiply(alpha, vm_mask))
                 except Exception:
                     pass
-            # Корректирующий слой: применяем цветокоррекцию к базе.
-            if getattr(layer, "kind", "raster") == "adjustment" and getattr(layer, "adjustment_type", ""):
-                params = getattr(layer, "adjustment_params", {}) or {}
-                try:
-                    from PIL import ImageEnhance
-                    if "brightness" in params:
-                        base = ImageEnhance.Brightness(base).enhance(float(params["brightness"]))
-                    if "contrast" in params:
-                        base = ImageEnhance.Contrast(base).enhance(float(params["contrast"]))
-                    if "saturation" in params:
-                        base = ImageEnhance.Color(base).enhance(float(params["saturation"]))
-                except Exception:
-                    pass
-                continue
             # Clipping mask: обрезать по альфа слоя ниже (base)
             if getattr(layer, "clipped", False):
                 base_alpha = base.getchannel("A")
