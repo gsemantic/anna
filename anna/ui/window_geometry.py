@@ -62,14 +62,15 @@ def restore_main_window(settings: Settings, window: QWidget) -> None:
 
 def save_tools_window(settings: Settings, tools: QWidget) -> None:
     """Сохранить позицию/размер и видимость панели инструментов."""
-    g = tools.geometry()
+    pos = tools.mapToGlobal(QPoint(0, 0))
+    size = tools.geometry().size()
     settings.set(
         "last_session.tools_window",
         {
-            "x": g.x(),
-            "y": g.y(),
-            "w": g.width(),
-            "h": g.height(),
+            "x": pos.x(),
+            "y": pos.y(),
+            "w": size.width(),
+            "h": size.height(),
             "visible": tools.isVisible(),
         },
     )
@@ -82,17 +83,19 @@ def restore_tools_window(settings: Settings, tools: QWidget) -> None:
     if not isinstance(data, dict):
         return
     try:
-        x = int(data.get("x", 20))
-        y = int(data.get("y", 20))
-        w = int(data.get("w", 560))
-        h = int(data.get("h", 420))
+        st = data
+        x = int(st.get("x", 20))
+        y = int(st.get("y", 20))
+        w = int(st.get("w", 560))
+        h = int(st.get("h", 420))
     except (TypeError, ValueError):
         return
     w = max(120, min(w, 4096))
     h = max(120, min(h, 4096))
     _clamp_to_screen(tools, x, y, w, h, fallback=(560, 420))
-    if data.get("visible", True):
+    if st.get("visible", True):
         tools.show()
+        tools.raise_()
     else:
         tools.hide()
 

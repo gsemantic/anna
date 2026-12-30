@@ -204,6 +204,9 @@ class OptionsBar(QWidget):
             canvas.paint_bucket_use_pattern = True
         except Exception:
             pass
+
+    def _on_selection_mode(self, idx: int) -> None:
+        canvas = self._canvas
         if canvas is None:
             return
         modes = ["new", "add", "subtract", "intersect"]

@@ -315,6 +315,8 @@ class BrushTool(Tool):
                 img.tobytes("raw", "RGBA"), img.width, img.height, QImage.Format_RGBA8888
             ).copy()
 
+        use_dabs = (blur > 0) or (self._spacing(canvas) > 1)
+
         if blur <= 0 and not use_dabs:
             # жёсткая линия — оригинальный путь (быстро, непрерывно)
             painter = QPainter(self._qimage)

@@ -496,6 +496,9 @@ class MainWindow(QMainWindow):
         filter_menu.addSeparator()
         filter_menu.addAction("Яркость/контраст...", self._filter_brightness_contrast)
         filter_menu.addAction("Насыщенность...", self._filter_saturation)
+        filter_menu.addSeparator()
+        filter_menu.addAction("Корректирующий слой: параметры...", self._adjustment_layer_editor)
+        filter_menu.addAction("Галерея фильтров...", self._filter_gallery)
 
         # --- Профили ---
         prof_menu = mb.addMenu("Про&фили")
@@ -832,6 +835,38 @@ class MainWindow(QMainWindow):
         canvas.apply_filter_to_active("saturation", saturation=val)
         canvas._commit_history()
         canvas.refresh()
+
+    def _adjustment_layer_editor(self) -> None:
+        canvas = self._active_canvas()
+        if canvas is None:
+            return
+        # Если активный слой не корректирующий — создаём новый
+        try:
+            layer = canvas.document.layers[canvas.document.active]
+            if getattr(layer, "kind", "raster") != "adjustment":
+                canvas._begin_history("Новый корректирующий слой")
+                from ..images.document import Layer
+                new = Layer("Коррекция", None, "adjustment",
+                            adjustment_type="brightness_contrast",
+                            adjustment_params={"brightness": 1.0, "contrast": 1.0, "saturation": 1.0})
+                canvas.document.add_layer(new)
+                canvas._commit_history()
+                canvas.refresh()
+        except Exception:
+            pass
+        from .adjustment_dialog import AdjustmentLayerDialog
+        dlg = AdjustmentLayerDialog(self, canvas)
+        if dlg.exec():
+            canvas.refresh()
+
+    def _filter_gallery(self) -> None:
+        canvas = self._active_canvas()
+        if canvas is None:
+            return
+        from .filter_gallery import FilterGalleryDialog
+        dlg = FilterGalleryDialog(self, canvas)
+        if dlg.exec():
+            canvas.refresh()
 
     def _iw_vector_to_raster(self):
         win = self._iw()

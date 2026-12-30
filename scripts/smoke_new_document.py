@@ -1,4 +1,6 @@
-"""Smoke-проверка: новый документ открывается отдельным окном ImageWindow."""
+"""Smoke-проверка: новый документ открывается отдельным окном ImageWindow
+через focus_tracker.
+"""
 
 import os
 import sys
@@ -14,7 +16,7 @@ def main() -> int:
     app = QApplication(sys.argv)  # noqa: F841
     from PIL import Image
 
-    from anna.images.document import ImageDocument, Layer
+    from anna.images.document import ImageDocument
     from anna.ui.main_window import MainWindow
     from anna.ui.image_window import ImageWindow
     from PySide6.QtCore import Qt
@@ -27,31 +29,26 @@ def main() -> int:
 
     ok = True
 
-    # 1. Проверим, что до создания нового документа ImageWindow не существует.
-    print("Количество ImageWindow до создания:", len(win._image_windows))
-    if len(win._image_windows) != 0:
+    # 1. До создания нового документа ImageWindow не существует.
+    print("Количество ImageWindow до создания:", len(win.focus_tracker.windows))
+    if len(win.focus_tracker.windows) != 0:
         print("-> False: уже есть ImageWindow")
         ok = False
 
-    # 2. Создадим новый документ через создание ImageWindow.
+    # 2. Создадим окно так, как это делает new_document через focus_tracker.
     doc = ImageDocument.from_image(Image.new("RGBA", (400, 300), (255, 0, 0, 255)))
-
-    # Создадим окно так, как это делает new_document.
     image_win = ImageWindow(doc, win.theme, parent=win)
     image_win.setWindowTitle("Anna — новый документ")
-    win._image_windows.append(image_win)
-    image_win.destroyed.connect(
-        lambda *_, w=image_win: win._image_windows.remove(w)
-        if w in win._image_windows
-        else None
-    )
+    win.focus_tracker.register_window(image_win)
+    # Эмулируем _show_image_window: именно он ставит _on_closed.
+    image_win._on_closed = win._on_image_window_closed
     image_win.show()
     app.processEvents()
 
-    # 3. Проверим, что ImageWindow создан и виден.
-    print("Количество ImageWindow после создания:", len(win._image_windows))
-    if len(win._image_windows) != 1:
-        print("-> False: ImageWindow не создан")
+    # 3. ImageWindow создан и виден.
+    print("Количество ImageWindow после создания:", len(win.focus_tracker.windows))
+    if len(win.focus_tracker.windows) != 1:
+        print("-> False: ImageWindow не зарегистрирован")
         ok = False
     else:
         print("ImageWindow виден:", image_win.isVisible())
@@ -59,16 +56,25 @@ def main() -> int:
             print("-> False: ImageWindow не виден")
             ok = False
 
-        # Проверим, что это отдельное окно с флагом Qt.Window.
-        print("ImageWindow имеет флаг Qt.Window:", bool(image_win.windowFlags() & Qt.Window))
-        if not bool(image_win.windowFlags() & Qt.Window):
+        # Это отдельное окно с флагом Qt.Window.
+        is_window = bool(image_win.windowFlags() & Qt.Window)
+        print("ImageWindow имеет флаг Qt.Window:", is_window)
+        if not is_window:
             print("-> False: ImageWindow не имеет флага Qt.Window")
             ok = False
 
-    # 4. Проверим, что главный документ не тронут.
+    # 4. Главный документ не тронут.
     print("Главный doc не тронут:", win.doc is None)
     if win.doc is not None:
         print("-> False: главный документ перезаписан")
+        ok = False
+
+    # 5. Закрытие окна — focus_tracker.unregister_window.
+    image_win.close()
+    app.processEvents()
+    print("Количество ImageWindow после закрытия:", len(win.focus_tracker.windows))
+    if len(win.focus_tracker.windows) != 0:
+        print("-> False: ImageWindow не снят с учёта")
         ok = False
 
     print("Всё работает:", ok)

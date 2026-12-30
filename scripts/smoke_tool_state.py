@@ -2,6 +2,7 @@
 
 import os
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -9,6 +10,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
 def main() -> int:
+    # Чистые настройки, чтобы форма выделения по умолчанию была select_rect,
+    # а не та, что сохранена на диске в пользовательской конфигурации.
+    tmp = tempfile.mkdtemp(prefix="anna-cfg-toolstate-")
+    os.environ["XDG_CONFIG_HOME"] = tmp
+
     from PySide6.QtWidgets import QApplication
     from PIL import Image
 

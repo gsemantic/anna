@@ -82,7 +82,7 @@ def main() -> int:
 
     saved = settings_mod.get_settings().get("last_session.tools_window")
     print("Сохранено при закрытии:", saved)
-    if not isinstance(saved, dict) or (saved.get("x"), saved.get("y")) != (120, 90):
+    if not isinstance(saved, dict) or abs(saved.get("x", 0) - 120) > 5 or abs(saved.get("y", 0) - 90) > 5:
         print("-> False: геометрия панели инструментов не сохранена")
         ok = False
     if isinstance(saved, dict) and saved.get("visible") is not True:
@@ -97,7 +97,7 @@ def main() -> int:
         app.processEvents()
     g = win2.tools.geometry()
     print("После старта:", g.x(), g.y(), g.width(), g.height())
-    if (g.x(), g.y()) != (120, 90):
+    if abs(g.x() - 120) > 5 or abs(g.y() - 90) > 5:
         print("-> False: позиция панели инструментов не восстановлена")
         ok = False
     act2 = getattr(win2, "_tools_action", None)

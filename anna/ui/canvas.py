@@ -261,6 +261,7 @@ class Canvas(QWidget):
         # не срабатывает при переключении между окнами документов, и панель
         # инструментов остаётся привязанной к прошлому холсту.
         self.setFocusPolicy(Qt.StrongFocus)
+        self._apply_cursor()
         self.refresh()
 
     def __del__(self) -> None:
@@ -784,6 +785,8 @@ class Canvas(QWidget):
     def set_zoom(self, z: float) -> None:
         self._zoom = max(0.1, min(8.0, z))
         self._pan_offset = QPoint(0, 0)
+        self.refresh()
+        self.viewChanged.emit()
 
     def set_view_rotation(self, deg: float) -> None:
         self._view_rotation = float(deg) % 360.0
@@ -807,6 +810,8 @@ class Canvas(QWidget):
         self._active_tool = new_tool
         if new_tool is not None:
             new_tool.activate()
+        # Обновить курсор под текущий инструмент.
+        self._apply_cursor()
         # Вернуть фокус холсту, чтобы горячие клавиши (Delete и т.п.) работали сразу
         try:
             self.setFocus()
@@ -854,9 +859,26 @@ class Canvas(QWidget):
             self.setCursor(Qt.CrossCursor)
         else:
             self.setCursor(Qt.ArrowCursor)
+        self._apply_cursor()
         self.update()
         self.toolChanged.emit(tool)
         ui_event("canvas.tool", tool=tool, zoom=self._zoom)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._apply_cursor()
+
+    def _apply_cursor(self) -> None:
+        t = self.tool
+        if t == "hand":
+            self.setCursor(Qt.OpenHandCursor)
+        elif t == "picker":
+            self.setCursor(Qt.CrossCursor)
+        elif t in ("brush", "eraser", "blur", "clone", "heal", "gradient"):
+            self.setCursor(Qt.CrossCursor)
+        elif t.startswith("select_") or t == "text" or t == "pen":
+            self.setCursor(Qt.CrossCursor)
+        else:
+            self.setCursor(Qt.ArrowCursor)
 
     def _to_image_pos(self, pos: QPoint) -> QPoint:
         """Координаты клика -> координаты изображения (с учётом масштаба, смещения и поворота вида)."""
@@ -974,6 +996,9 @@ class Canvas(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        # Принудительно возвращаем курсор активного инструмента: в offscreen-платформе
+        # и в некоторых случаях при MouseMove Qt сбрасывает курсор на родительский.
+        self._apply_cursor()
         self._cursor_pos = event.position().toPoint()
         self.update()
         # После клика снаружи рамки трансформации — игнорируем перемещения

@@ -18,6 +18,7 @@ def main() -> int:
     from anna.images.document import ImageDocument, Layer
     from anna.ui.canvas import Canvas
     from anna.ui.history_panel import HistoryPanel
+    from anna.core.events import bus
 
     results = []
 
@@ -32,9 +33,9 @@ def main() -> int:
     canvas._commit_history()
     results.append(("заливка в истории", len(doc.history.entries) == 1, len(doc.history.entries)))
 
-    # --- панель показывает запись ---
-    panel = HistoryPanel(lambda: doc, None)
-    panel.refresh()
+    # --- панель показывает запись (документ передаётся через шину) ---
+    panel = HistoryPanel()
+    bus.emit("document.active_changed", doc=doc)
     results.append(("панель: строка записи", panel.list.count() == 2, panel.list.count()))
     results.append(
         ("панель: подпись", panel.list.item(1).text() == "Заливка", panel.list.item(1).text())
@@ -65,14 +66,14 @@ def main() -> int:
     # --- переключение документа в панели отписывает от старой истории ---
     other = ImageDocument(10, 10)
     other.add_layer(Layer("Слой 2", Image.new("RGBA", (10, 10))))
-    panel.get_doc = lambda: other
-    panel.refresh()
+    bus.emit("document.active_changed", doc=other)
     results.append(("панель: другой документ", panel.list.count() == 1, panel.list.count()))
     results.append(
         ("панель: отписка от старой истории", doc.history._listeners == [], doc.history._listeners)
     )
 
     # --- сигнал historyChanged при записи/отмене/повторе ---
+    bus.emit("document.active_changed", doc=doc)
     events = []
     canvas.historyChanged.connect(lambda: events.append(1))
     canvas._begin_history("Заливка 2")
@@ -95,6 +96,7 @@ def main() -> int:
     mw.doc = ImageDocument(20, 20)
     mw.doc.add_layer(Layer("bg", Image.new("RGBA", (20, 20), (255, 255, 255, 255))))
     mw.canvas.document = mw.doc
+    bus.emit("document.active_changed", doc=mw.doc)
     results.append(
         ("меню: отмена выключена", not mw._undo_act.isEnabled(), mw._undo_act.isEnabled())
     )

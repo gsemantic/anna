@@ -821,6 +821,15 @@ class ToolsPanel(QMainWindow):
         self._brush_preset_items = all_presets()
         for p in self._brush_preset_items:
             self.brush_preset.addItem(p.name)
+            # UX-полировка: подсказка с параметрами пресета
+            idx = self.brush_preset.count() - 1
+            self.brush_preset.setItemData(
+                idx,
+                "Размер %d, разм. %d, жёстк. %d, шаг %d, кругл. %d, угол %d, непрозр. %d, поток %d%s"
+                % (p.size, p.blur, p.hardness, p.spacing, p.roundness, p.angle, p.opacity, p.flow,
+                   ", нажим" if p.use_pressure else ""),
+                Qt.ToolTipRole,
+            )
         self.brush_preset.blockSignals(False)
 
     def _on_brush_preset_changed(self, index: int) -> None:
