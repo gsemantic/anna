@@ -51,7 +51,7 @@ def main() -> int:
     dlg.sl_brightness.setValue(150)
     dlg.sl_contrast.setValue(80)
     dlg.sl_saturation.setValue(120)
-    dlg._apply()
+    dlg._on_accept()
     app.processEvents()
     print("Параметры после применения:", doc.layers[doc.active].adjustment_params)
     ok = ok and doc.layers[doc.active].adjustment_params["brightness"] == 1.5
