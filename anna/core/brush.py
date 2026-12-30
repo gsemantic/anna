@@ -71,6 +71,11 @@ def builtin_presets() -> list[BrushPreset]:
     return [BrushPreset.from_dict(d) for d in BUILTIN_PRESETS_DATA]
 
 
+def builtin_preset_names() -> set[str]:
+    """Множество имён встроенных пресетов (для UI-разделения user vs builtin)."""
+    return {d["name"] for d in BUILTIN_PRESETS_DATA}
+
+
 def _settings():
     from .settings import get_settings
 
