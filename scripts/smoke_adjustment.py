@@ -64,9 +64,11 @@ def main() -> int:
 
     # --- галерея фильтров ---
     gdlg = FilterGalleryDialog(mw, c)
-    print("Галерея: пунктов", gdlg.list.count())
-    ok = ok and gdlg.list.count() == 7
-    gdlg.list.setCurrentRow(1)  # sharpen
+    n_items = sum(gdlg.tree.topLevelItem(i).childCount()
+                  for i in range(gdlg.tree.topLevelItemCount()))
+    print("Галерея: пунктов", n_items)
+    ok = ok and n_items == 7
+    gdlg.tree.setCurrentItem(gdlg._filter_items["sharpen"])  # sharpen
     gdlg._apply()
     app.processEvents()
     print("Фильтр применён")
