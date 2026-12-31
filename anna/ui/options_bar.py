@@ -1,16 +1,21 @@
 """Панель свойств активного инструмента (options bar), как в Photoshop.
 
 Располагается под меню главного окна. Содержимое зависит от активного
-инструмента и активного холста.
+инструмента и активного холста. Все параметры инструментов находятся здесь.
 """
 
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
+    QColorDialog,
+    QDoubleSpinBox,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QSlider,
     QSpinBox,
     QWidget,
@@ -27,7 +32,7 @@ class OptionsBar(QWidget):
         self._container_layout = QHBoxLayout(self)
         self._container_layout.setContentsMargins(6, 4, 6, 4)
         self._container_layout.setSpacing(8)
-        self.setMinimumHeight(32)
+        self.setMinimumHeight(36)
         self._refresh()
 
     def set_canvas(self, canvas) -> None:
@@ -58,6 +63,12 @@ class OptionsBar(QWidget):
         lbl.setStyleSheet("font-weight: 600;")
         return lbl
 
+    def _set(self, attr: str, value) -> None:
+        canvas = self._canvas
+        if canvas is None:
+            return
+        setattr(canvas, attr, value)
+
     def _refresh(self) -> None:
         self._clear()
         canvas = self._canvas
@@ -67,7 +78,9 @@ class OptionsBar(QWidget):
             return
 
         tool = getattr(canvas, "tool", "")
-        if tool in ("brush", "eraser", "blur", "clone", "heal", "dodge", "burn", "sponge", "background_eraser", "magic_eraser"):
+        brush_tools = ("brush", "eraser", "blur", "clone", "heal", "dodge", "burn",
+                       "sponge", "background_eraser", "magic_eraser")
+        if tool in brush_tools:
             self._add(self._label("Размер:"))
             size = QSpinBox()
             size.setRange(1, 256)
@@ -75,12 +88,94 @@ class OptionsBar(QWidget):
             size.valueChanged.connect(lambda v: self._set("brush_size", v))
             self._add(size)
 
-            self._add(self._label("Жёсткость:"))
+            color_btn = QPushButton("Цвет")
+            color_btn.clicked.connect(self._pick_color)
+            self._add(color_btn)
+
+            self._add(self._label("Разм.:"))
+            blur = QSpinBox()
+            blur.setRange(0, 100)
+            blur.setValue(getattr(canvas, "brush_blur", 0))
+            blur.valueChanged.connect(lambda v: self._set_blur(v))
+            self._add(blur)
+
+            self._add(self._label("Жёстк.:"))
             hard = QSpinBox()
             hard.setRange(0, 100)
             hard.setValue(getattr(canvas, "brush_hardness", 100))
-            hard.valueChanged.connect(lambda v: self._set("brush_hardness", v))
+            hard.valueChanged.connect(lambda v: self._set_hardness(v))
             self._add(hard)
+
+            self._add(self._label("Шаг:"))
+            sp = QSpinBox()
+            sp.setRange(1, 200)
+            sp.setValue(getattr(canvas, "brush_spacing", 25))
+            sp.valueChanged.connect(lambda v: self._set("brush_spacing", int(v)))
+            self._add(sp)
+
+            self._add(self._label("Кругл.:"))
+            rnd = QSpinBox()
+            rnd.setRange(1, 100)
+            rnd.setValue(getattr(canvas, "brush_roundness", 100))
+            rnd.valueChanged.connect(lambda v: self._set("brush_roundness", int(v)))
+            self._add(rnd)
+
+            self._add(self._label("Угол:"))
+            ang = QSpinBox()
+            ang.setRange(0, 180)
+            ang.setValue(getattr(canvas, "brush_angle", 0))
+            ang.valueChanged.connect(lambda v: self._set("brush_angle", int(v)))
+            self._add(ang)
+
+            self._add(self._label("Непрозр.:"))
+            op = QSpinBox()
+            op.setRange(1, 100)
+            op.setValue(getattr(canvas, "brush_opacity", 100))
+            op.valueChanged.connect(lambda v: self._set("brush_opacity", int(v)))
+            self._add(op)
+
+            self._add(self._label("Поток:"))
+            fl = QSpinBox()
+            fl.setRange(1, 100)
+            fl.setValue(getattr(canvas, "brush_flow", 100))
+            fl.valueChanged.connect(lambda v: self._set("brush_flow", int(v)))
+            self._add(fl)
+
+            dyn = QCheckBox("Нажим")
+            dyn.setChecked(getattr(canvas, "brush_use_pressure", False))
+            dyn.toggled.connect(lambda v: self._set("brush_use_pressure", bool(v)))
+            self._add(dyn)
+
+            self._add(self._label("Наклон:"))
+            ts = QSpinBox()
+            ts.setRange(0, 100)
+            ts.setValue(getattr(canvas, "brush_tilt_sensitivity", 0))
+            ts.valueChanged.connect(lambda v: self._set("brush_tilt_sensitivity", int(v)))
+            self._add(ts)
+
+            self._add(self._label("Скорость:"))
+            vs = QSpinBox()
+            vs.setRange(0, 100)
+            vs.setValue(getattr(canvas, "brush_velocity_sensitivity", 0))
+            vs.valueChanged.connect(lambda v: self._set("brush_velocity_sensitivity", int(v)))
+            self._add(vs)
+
+            self._add(self._label("Затух.:"))
+            fd = QSpinBox()
+            fd.setRange(0, 100)
+            fd.setValue(getattr(canvas, "brush_fade", 0))
+            fd.valueChanged.connect(lambda v: self._set("brush_fade", int(v)))
+            self._add(fd)
+
+            # пресеты
+            self._add(self._label("Пресет:"))
+            from ..core.brush import all_presets, apply_preset
+            combo = QComboBox()
+            items = all_presets()
+            for p in items:
+                combo.addItem(p.name)
+            combo.currentIndexChanged.connect(lambda i: self._apply_preset(i, items))
+            self._add(combo)
 
             if tool in ("clone", "heal"):
                 self._add(QLabel("Alt+клик — источник"))
@@ -146,10 +241,18 @@ class OptionsBar(QWidget):
             sw.valueChanged.connect(lambda v: self._set("brush_size", v))
             self._add(sw)
             self._add(QLabel("Заливка/обводка из цвета кисти"))
+        elif tool in ("pen", "contour"):
+            if tool == "contour":
+                self._add(self._label("Скругление:"))
+                cr = QDoubleSpinBox()
+                cr.setRange(0.0, 200.0)
+                cr.setDecimals(1)
+                cr.setValue(getattr(canvas, "_contour_radius", 0.0))
+                cr.valueChanged.connect(lambda v: self._set_contour_radius(v))
+                self._add(cr)
+            self._add(QLabel("Клик — узлы; Enter — завершить; Esc — отмена"))
         elif tool == "text":
             self._add(QLabel("Текст: клик — создать/редактировать; Ctrl+Shift+F — форматирование"))
-        elif tool in ("pen", "contour"):
-            self._add(QLabel("Клик — узлы; Enter — завершить; Esc — отмена"))
         elif tool in ("hand", "zoom"):
             self._add(QLabel("Пробел — временная рука; Ctrl+колесо — зум"))
         else:
@@ -157,37 +260,34 @@ class OptionsBar(QWidget):
 
         self._container_layout.addStretch(1)
 
-    def _set(self, attr: str, value) -> None:
+    def _set_blur(self, v: int) -> None:
         canvas = self._canvas
         if canvas is None:
             return
-        setattr(canvas, attr, value)
-        # Синхронизация с панелью инструментов
-        tools = getattr(self.main, "tools", None)
-        if tools is not None:
-            if attr == "brush_size" and hasattr(tools, "size"):
-                tools.size.blockSignals(True)
-                tools.size.setValue(value)
-                tools.size.blockSignals(False)
-            if attr == "brush_hardness" and hasattr(tools, "hardness"):
-                tools.hardness.blockSignals(True)
-                tools.hardness.setValue(value)
-                tools.hardness.blockSignals(False)
-            if attr == "magic_tolerance" and hasattr(tools, "tolerance_slider"):
-                tools.tolerance_slider.blockSignals(True)
-                tools.tolerance_slider.setValue(value)
-                tools.tolerance_slider.blockSignals(False)
+        canvas.brush_blur = v
+        # синхронизируем жёсткость (как в старой панели)
+        # ничего дополнительно
 
-    def _open_gradient_editor(self) -> None:
+    def _set_hardness(self, v: int) -> None:
         canvas = self._canvas
         if canvas is None:
             return
-        from .gradient_dialog import GradientEditorDialog
+        canvas.brush_hardness = v
 
-        dlg = GradientEditorDialog(self, canvas)
-        if dlg.exec():
-            canvas.refresh()
-            canvas.update()
+    def _pick_color(self) -> None:
+        canvas = self._canvas
+        if canvas is None:
+            return
+        color = QColorDialog.getColor(canvas.brush_color, self, "Цвет кисти")
+        if color.isValid():
+            canvas.brush_color = color
+
+    def _apply_preset(self, index: int, items) -> None:
+        canvas = self._canvas
+        if canvas is None or index < 0 or index >= len(items):
+            return
+        from ..core.brush import apply_preset
+        apply_preset(canvas, items[index])
 
     def _load_pattern(self) -> None:
         canvas = self._canvas
@@ -212,4 +312,26 @@ class OptionsBar(QWidget):
         modes = ["new", "add", "subtract", "intersect"]
         if 0 <= idx < len(modes):
             canvas._selection_mode = modes[idx]
-            # intersect реализован для всех инструментов выделения.
+
+    def _open_gradient_editor(self) -> None:
+        canvas = self._canvas
+        if canvas is None:
+            return
+        from .gradient_dialog import GradientEditorDialog
+        dlg = GradientEditorDialog(self, canvas)
+        if dlg.exec():
+            canvas.refresh()
+            canvas.update()
+
+    def _set_contour_radius(self, v: float) -> None:
+        canvas = self._canvas
+        if canvas is None:
+            return
+        canvas._contour_radius = float(v)
+        tool = getattr(canvas, "_active_tool", None)
+        if tool is not None and hasattr(tool, "_radius"):
+            tool._radius = float(v)
+        try:
+            canvas.update()
+        except Exception:
+            pass
