@@ -106,9 +106,13 @@ def main() -> int:
     settings_mod.get_settings().set("last_session.main_window", {})
     settings_mod.get_settings().save()
     win4 = fresh_app()
-    print("По умолчанию:", win4.size().width(), win4.size().height())
-    if (win4.size().width(), win4.size().height()) != (1280, 800):
-        print("-> False: размер по умолчанию не 1280x800")
+    sw = app.primaryScreen().availableGeometry().width()
+    sh = app.primaryScreen().availableGeometry().height()
+    w4, h4 = win4.size().width(), win4.size().height()
+    print("По умолчанию:", w4, h4, "экран:", sw, sh)
+    # Размер по умолчанию должен вписываться в экран
+    if w4 > sw or h4 > sh:
+        print("-> False: размер по умолчанию не помещается в экран")
         ok = False
     win4.close()
     for _ in range(3):

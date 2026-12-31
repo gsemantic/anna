@@ -246,6 +246,7 @@ class MainWindow(QMainWindow):
         from .navigator_panel import NavigatorPanel
         self.navigator = NavigatorPanel()
         self.docks.add("navigator", "Навигатор", self.navigator)
+        # Дочернее окно параметров инструментов (раньше — нижняя часть ToolsPanel).
 
     def _connect_docks(self) -> None:
         for win in self.docks.windows.values():
@@ -1494,6 +1495,20 @@ class MainWindow(QMainWindow):
 
     def _on_tracker_focus_changed(self, win: ImageWindow | None) -> None:
         """Колбэк от FocusTracker: обновить панели при смене активного окна."""
+        # Фокус ушёл из окна документа во вспомогательное окно (панель
+        # инструментов, слои, история и т.п.) при открытом документе — не
+        # переключаем панель на пустой встроенный холст, иначе выбранный
+        # инструмент «сбрасывается» на «руку».
+        if win is None and getattr(self, "focus_tracker", None) is not None and self.focus_tracker.last_window is not None:
+            last = self.focus_tracker.last_window
+            if getattr(last, "doc", None) is not None:
+                try:
+                    self.layers.refresh()
+                    self.history.refresh()
+                    self._sync_history_actions()
+                except Exception:
+                    pass
+                return
         if win is None:
             self.tools.set_canvas(self.canvas)
             self.options_bar.set_canvas(self.canvas)
@@ -1516,12 +1531,7 @@ class MainWindow(QMainWindow):
 
     def _on_image_window_closed(self, win: ImageWindow) -> None:
         """Сохранить геометрию закрываемого окна с документом."""
-        g = win.frameGeometry()
-        self.settings.set(
-            "last_session.image_window",
-            {"x": g.x(), "y": g.y(), "w": g.width(), "h": g.height()},
-        )
-        self.settings.save()
+        save_last_image_window_geometry(self.settings, win)
         was_active = win is self.focus_tracker.active_window
         # Сразу снимаем окно из трекера фокуса: иначе focus_tracker.last_window
         # продолжает указывать на закрытое (но ещё не уничтоженное Qt-окно)
