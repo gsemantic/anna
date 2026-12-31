@@ -105,13 +105,33 @@ class ImageDocument:
             if getattr(layer, "kind", "raster") == "adjustment" and getattr(layer, "adjustment_type", ""):
                 params = getattr(layer, "adjustment_params", {}) or {}
                 try:
-                    from PIL import ImageEnhance
-                    if "brightness" in params:
-                        base = ImageEnhance.Brightness(base).enhance(float(params["brightness"]))
-                    if "contrast" in params:
-                        base = ImageEnhance.Contrast(base).enhance(float(params["contrast"]))
-                    if "saturation" in params:
-                        base = ImageEnhance.Color(base).enhance(float(params["saturation"]))
+                    from .filters import adjust, levels
+                    adj_type = getattr(layer, "adjustment_type", "")
+                    if adj_type == "levels":
+                        base = levels(base,
+                                      in_black=float(params.get("in_black", 0.0)),
+                                      in_white=float(params.get("in_white", 1.0)),
+                                      gamma=float(params.get("gamma", 1.0)),
+                                      out_black=float(params.get("out_black", 0.0)),
+                                      out_white=float(params.get("out_white", 1.0)))
+                    elif adj_type == "hue_saturation":
+                        from .filters import hue_saturation
+                        base = hue_saturation(base,
+                                              hue_shift=float(params.get("hue", 0.0)),
+                                              saturation=float(params.get("saturation", 0.0)),
+                                              lightness=float(params.get("lightness", 0.0)))
+                    elif adj_type == "curves":
+                        from .filters import curves
+                        base = curves(base,
+                                      points=params.get("points", None),
+                                      mode=params.get("curves_mode", "rgb"))
+                    else:
+                        # brightness_contrast (и legacy)
+                        base = adjust(base,
+                                      brightness=float(params.get("brightness", 0.0)),
+                                      contrast=float(params.get("contrast", 0.0)),
+                                      saturation=float(params.get("saturation", 0.0)),
+                                      hue=float(params.get("hue", 0.0)))
                 except Exception:
                     pass
                 continue

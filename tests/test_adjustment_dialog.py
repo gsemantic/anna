@@ -75,10 +75,12 @@ def test_dialog_slider_spin_sync(qapp):
     doc, layer = _make_doc_with_adjustment()
     canvas = Canvas(document=doc)
     dlg = AdjustmentLayerDialog(canvas=canvas)
-    dlg.spin_brightness.setValue(2.0)
-    assert dlg.sl_brightness.value() == 200
-    dlg.sl_brightness.setValue(50)
-    assert abs(dlg.spin_brightness.value() - 0.5) < 1e-6
+    # spinner 0.5 → slider 50 (scale -100..100 → -1.0..1.0)
+    dlg.spin_brightness.setValue(0.5)
+    assert dlg.sl_brightness.value() == 50
+    # slider -50 → spinner -0.5
+    dlg.sl_brightness.setValue(-50)
+    assert abs(dlg.spin_brightness.value() - (-0.5)) < 1e-6
 
 
 def test_dialog_live_update_writes_layer(qapp):
@@ -86,12 +88,12 @@ def test_dialog_live_update_writes_layer(qapp):
     canvas = Canvas(document=doc)
     dlg = AdjustmentLayerDialog(canvas=canvas)
     dlg.cb_preview.setChecked(True)
-    dlg.spin_brightness.setValue(1.5)
-    dlg.spin_contrast.setValue(0.8)
-    dlg.spin_saturation.setValue(1.2)
-    assert abs(layer.adjustment_params["brightness"] - 1.5) < 1e-6
-    assert abs(layer.adjustment_params["contrast"] - 0.8) < 1e-6
-    assert abs(layer.adjustment_params["saturation"] - 1.2) < 1e-6
+    dlg.spin_brightness.setValue(0.3)
+    dlg.spin_contrast.setValue(-0.2)
+    dlg.spin_saturation.setValue(0.5)
+    assert abs(layer.adjustment_params["brightness"] - 0.3) < 1e-6
+    assert abs(layer.adjustment_params["contrast"] - (-0.2)) < 1e-6
+    assert abs(layer.adjustment_params["saturation"] - 0.5) < 1e-6
 
 
 def test_dialog_rejects_without_adjustment_layer(qapp):
@@ -105,3 +107,77 @@ def test_dialog_rejects_without_adjustment_layer(qapp):
     dlg = AdjustmentLayerDialog(canvas=canvas, auto_confirm=True)
     # диалог должен быть отвергнут (result() == 0)
     assert dlg.result() == 0
+
+
+# ---- Curves ---------------------------------------------------------------
+
+def _make_doc_with_curves(width: int = 20, height: int = 20):
+    doc = ImageDocument(width=width, height=height)
+    layer = Layer(
+        kind="adjustment",
+        name="Curves",
+        adjustment_type="curves",
+        adjustment_params={
+            "points": [[0, 0], [64, 32], [128, 128], [192, 224], [255, 255]],
+            "curves_mode": "luma",
+        },
+    )
+    doc.add_layer(layer)
+    doc.active = len(doc.layers) - 1
+    return doc, layer
+
+
+def test_dialog_loads_curves(qapp):
+    doc, layer = _make_doc_with_curves()
+    canvas = Canvas(document=doc)
+    dlg = AdjustmentLayerDialog(canvas=canvas)
+    assert dlg.combo_type.currentText() == "curves"
+    assert dlg.box_curves.isHidden() is False
+    assert dlg.box_bc.isHidden() is True
+    pts = dlg.curve_widget.points()
+    assert len(pts) == 5
+    assert pts[1] == (64.0, 32.0)
+    assert pts[3] == (192.0, 224.0)
+    assert dlg.combo_curves_mode.currentText() == "Luma"
+
+
+def test_dialog_curves_group_visibility(qapp):
+    doc, layer = _make_doc_with_curves()
+    canvas = Canvas(document=doc)
+    dlg = AdjustmentLayerDialog(canvas=canvas)
+    assert dlg.box_curves.isHidden() is False
+
+    dlg.combo_type.setCurrentText("brightness_contrast")
+    assert dlg.box_curves.isHidden() is True
+    assert dlg.box_bc.isHidden() is False
+
+    dlg.combo_type.setCurrentText("curves")
+    assert dlg.box_curves.isHidden() is False
+    assert dlg.box_bc.isHidden() is True
+
+
+def test_dialog_curves_points_saved_to_layer(qapp):
+    doc, layer = _make_doc_with_curves()
+    canvas = Canvas(document=doc)
+    dlg = AdjustmentLayerDialog(canvas=canvas)
+    dlg.cb_preview.setChecked(True)
+    # Перетащим средний узел: pts[2] = (128, 128) → (128, 64)
+    dlg.curve_widget.set_points([(0, 0), (64, 64), (128, 64), (192, 192), (255, 255)])
+    dlg.combo_curves_mode.setCurrentText("RGB")
+    # live-update должен записать в layer
+    pts = layer.adjustment_params["points"]
+    assert pts[2] == [128.0, 64.0]
+    assert layer.adjustment_params["curves_mode"] == "rgb"
+
+
+def test_dialog_curves_reset(qapp):
+    doc, layer = _make_doc_with_curves()
+    canvas = Canvas(document=doc)
+    dlg = AdjustmentLayerDialog(canvas=canvas)
+    dlg.cb_preview.setChecked(True)
+    dlg.btn_reset.click()
+    pts = dlg.curve_widget.points()
+    # Линейная кривая: y == x для всех узлов.
+    for x, y in pts:
+        assert abs(x - y) < 1e-6
+    assert dlg.combo_curves_mode.currentText() == "RGB"
