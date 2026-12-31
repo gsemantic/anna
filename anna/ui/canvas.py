@@ -2063,6 +2063,109 @@ class Canvas(QWidget):
                 nodes.append(p)
         return nodes
 
+    def _apply_transform_to_image(self) -> None:
+        """Применить текущую трансформацию к пикселям активного растрового слоя."""
+        if not self.document or self._transform_orig_path is None:
+            return
+        layer_idx = self.document.active
+        if layer_idx is None or not (0 <= layer_idx < len(self.document.layers)):
+            return
+        layer = self.document.layers[layer_idx]
+        if layer.is_vector or layer.image is None:
+            return
+
+        ttype = self._transform_type
+        orig_rect = self._transform_orig_rect
+        if orig_rect is None or orig_rect.isEmpty():
+            return
+
+        # Собираем QTransform
+        t = QTransform()
+        valid = False
+
+        if ttype in (TransformType.DISTORT, TransformType.PERSPECTIVE) and \
+                self._transform_quad is not None and self._transform_orig_quad is not None:
+            valid = QTransform.quadToQuad(
+                QPolygonF([QPointF(p) for p in self._transform_orig_quad]),
+                QPolygonF([QPointF(p) for p in self._transform_quad]),
+                t)
+        elif ttype == TransformType.SKEW:
+            orig = orig_rect
+            cx = orig.x() + orig.width() / 2.0
+            cy = orig.y() + orig.height() / 2.0
+            t.translate(cx, cy)
+            t.shear(self._transform_skew_x / max(1, orig.width()),
+                    self._transform_skew_y / max(1, orig.height()))
+            t.translate(-cx, -cy)
+            valid = True
+        else:
+            # SCALE / ROTATE — через scale и rotate из _transform_rect и _transform_rotation
+            r = self._transform_rect
+            if r is None or r.isEmpty():
+                return
+            orig = orig_rect
+            if orig.width() < 1 or orig.height() < 1:
+                return
+            sx = r.width() / orig.width()
+            sy = r.height() / orig.height()
+            t.translate(r.x() - orig.x(), r.y() - orig.y())
+            t.scale(sx, sy)
+            if abs(self._transform_rotation) > 0.001:
+                cx = r.x() + r.width() / 2.0
+                cy = r.y() + r.height() / 2.0
+                rot = QTransform().translate(cx, cy).rotate(self._transform_rotation).translate(-cx, -cy)
+                t = rot * t
+            valid = True
+
+        if not valid:
+            return
+
+        # Преобразуем QTransform в список коэффициентов для PIL.Image.transform
+        # QTransform — аффинная матрица 3×3: [m11 m12 m13] [m21 m22 m23] [0 0 1]
+        # PIL.transform(method, data): для AFFINE data = (a, b, c, d, e, f)
+        # где a=m11, b=m12, c=m13, d=m21, e=m22, f=m23
+        # Но QTransform задаёт отображение из src→dst.
+        # PIL.transform ожидает обратное отображение: для каждого dst-пикселя где брать src.
+        # Берём инверс.
+        inv, ok = t.inverted()
+        if not ok:
+            return
+
+        m11 = inv.m11()
+        m12 = inv.m12()
+        m13 = inv.m13()
+        m21 = inv.m21()
+        m22 = inv.m22()
+        m23 = inv.m23()
+
+        # bbox трансформированной области
+        poly = QPolygonF(QRectF(orig_rect))
+        mapped = t.map(poly)
+        bbox = mapped.boundingRect().toRect()
+        if bbox.isEmpty():
+            return
+
+        # Расширяем на 1px чтобы избежать артефактов на границе
+        bbox = bbox.adjusted(-1, -1, 1, 1)
+
+        # Координаты относительно слоя layer.x, layer.y
+        # PIL.Image.transform ожидает данные в координатах всего изображения
+        w = self.document.width
+        h = self.document.height
+
+        src_img = layer.image.convert("RGBA")
+        # Применяем аффинное преобразование
+        # Используем AFFINE с билинейной интерполяцией
+        dst = src_img.transform(
+            (w, h),
+            PILImage.Transform.AFFINE,
+            (m11, m12, m13, m21, m22, m23),
+            PILImage.Resampling.BILINEAR,
+            fill=0,
+        )
+        layer.image = dst
+        self.refresh()
+
     def _exit_transform_mode(self, apply: bool = True) -> None:
         """Выйти из режима трансформации. Если apply — применить изменения к selection."""
         if not self._transform_mode or not self.document:
@@ -2199,6 +2302,9 @@ class Canvas(QWidget):
                 self._transform_vector_obj_id = ""
                 self._selected_vector_layer_idx = -1
                 self._selected_vector_obj_id = ""
+            # Применить трансформацию к пикселям растрового слоя
+            if apply:
+                self._apply_transform_to_image()
         elif not apply:
             # Отмена: восстанавливаем исходное выделение
             if self._transform_orig_path is not None:
