@@ -250,6 +250,8 @@ class Canvas(QWidget):
         self._transform_skew_y: float = 0.0
         self._transform_quad: list | None = None
         self._transform_orig_quad: list | None = None
+        self._transform_grid: list[QPointF] | None = None      # 4×4 = 16 узлов для DISTORT
+        self._transform_orig_grid: list[QPointF] | None = None
         self._rotate_handle_screen: QPoint | None = None
         # Анимация "бегущих муравьёв" для рамки трансформации
         self._marching_ants_offset = 0
@@ -1425,10 +1427,46 @@ class Canvas(QWidget):
                 painter.drawLine(a, b)
             handle_size = 8
             half = handle_size // 2
-            painter.setBrush(QColor(255, 255, 255))
-            painter.setPen(QPen(QColor(0, 150, 220), 1))
-            for pt in qscreen:
-                painter.drawRect(pt.x() - half, pt.y() - half, handle_size, handle_size)
+
+            # DISTORT: рисуем сетку 4×4 (линии + все 16 узлов)
+            if self._transform_type == TransformType.DISTORT and self._transform_grid is not None:
+                gscreen = [QPoint(int(p.x() * z + ox), int(p.y() * z + oy))
+                           for p in self._transform_grid]
+                grid_pen = QPen(QColor(0, 200, 255, 140), 1, Qt.SolidLine)
+                painter.setPen(grid_pen)
+                painter.setBrush(Qt.NoBrush)
+                # Горизонтальные линии (по рядам)
+                for row in range(4):
+                    for col in range(3):
+                        i = row * 4 + col
+                        painter.drawLine(gscreen[i], gscreen[i + 1])
+                # Вертикальные линии (по столбцам)
+                for col in range(4):
+                    for row in range(3):
+                        i = row * 4 + col
+                        painter.drawLine(gscreen[i], gscreen[i + 4])
+                # Узлы сетки (все 16, кроме углов — рисуем меньшие квадраты)
+                node_size = 6
+                half_n = node_size // 2
+                # Сначала углы (такие же как основной quad)
+                painter.setBrush(QColor(255, 255, 255))
+                painter.setPen(QPen(QColor(0, 150, 220), 1))
+                for pt in qscreen:
+                    painter.drawRect(pt.x() - half, pt.y() - half, handle_size, handle_size)
+                # Внутренние узлы (меньшие)
+                interior_indices = [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14]
+                painter.setBrush(QColor(200, 230, 255))
+                painter.setPen(QPen(QColor(0, 150, 220), 1))
+                for idx in interior_indices:
+                    pt = gscreen[idx]
+                    painter.drawRect(pt.x() - half_n, pt.y() - half_n, node_size, node_size)
+            else:
+                # PERSPECTIVE: только 4 угла
+                painter.setBrush(QColor(255, 255, 255))
+                painter.setPen(QPen(QColor(0, 150, 220), 1))
+                for pt in qscreen:
+                    painter.drawRect(pt.x() - half, pt.y() - half, handle_size, handle_size)
+
             painter.save()
             painter.setPen(QColor(255, 255, 255, 180))
             font = painter.font()
@@ -1655,9 +1693,10 @@ class Canvas(QWidget):
         oy = self._pan_offset.y()
         r = self._transform_rect
 
-        # Для DISTORT/PERSPECTIVE ручки — по углам quad
+        # Для DISTORT/PERSPECTIVE ручки — по углам quad (и узлы сетки для DISTORT)
         if self._transform_type in (TransformType.DISTORT, TransformType.PERSPECTIVE) and \
                 self._transform_quad is not None:
+            # Сначала проверяем углы quad (как и раньше)
             handle_size = 8
             half = handle_size // 2 + 2
             for i, p in enumerate(self._transform_quad):
@@ -1667,6 +1706,16 @@ class Canvas(QWidget):
                 if rect.contains(screen_pos):
                     # возвращаем 0,2,4,6 чтобы попасть в corner_map
                     return i * 2
+            # Для DISTORT: проверяем внутренние узлы сетки
+            if self._transform_type == TransformType.DISTORT and self._transform_grid is not None:
+                interior_indices = [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14]
+                for idx in interior_indices:
+                    p = self._transform_grid[idx]
+                    hx = int(p.x() * z + ox)
+                    hy = int(p.y() * z + oy)
+                    rect = QRect(hx - half, hy - half, handle_size + 4, handle_size + 4)
+                    if rect.contains(screen_pos):
+                        return 100 + idx  # 100+ = внутренний узел сетки
             return -1
         x = r.x()
         y = r.y()
@@ -1722,7 +1771,10 @@ class Canvas(QWidget):
             self._drag_skew(handle, screen_pos)
             return
         if ttype in (TransformType.DISTORT, TransformType.PERSPECTIVE):
-            self._drag_quad(handle, screen_pos)
+            if ttype == TransformType.DISTORT and handle >= 100:
+                self._drag_grid_node(handle, screen_pos)
+            else:
+                self._drag_quad(handle, screen_pos)
             return
 
         start = self._transform_drag_start
@@ -1822,10 +1874,48 @@ class Canvas(QWidget):
         pos_doc = QPointF((screen_pos.x() - ox) / z, (screen_pos.y() - oy) / z)
         # handle приходят как 0,2,4,6 (углы рамки) — мапим в индексы quad 0..3
         corner_map = {0: 0, 2: 1, 4: 2, 6: 3}
+        moved = False
         if handle in corner_map:
             self._transform_quad[corner_map[handle]] = pos_doc
+            moved = True
         elif 0 <= handle <= 3:
             self._transform_quad[handle] = pos_doc
+            moved = True
+        if moved and self._transform_type == TransformType.DISTORT and self._transform_grid is not None:
+            # Пересчитываем сетку по новым углам, сохраняя относительное смещение внутренних узлов
+            new_grid = self._build_distort_grid(self._transform_quad)
+            # Переносим внутренние узлы пропорционально изменению углов
+            if self._transform_orig_grid is not None:
+                for idx in [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14]:
+                    old_p = self._transform_orig_grid[idx]
+                    # Относительная позиция узла относительно своих 4 окружающих углов
+                    # Интерполируем из новой сетки
+                    new_p = new_grid[idx]
+                    # Сохраняем смещение, которое пользователь сделал относительно базовой позиции
+                    # Текущее смещение узла относительно оригинальной сетки
+                    if self._transform_grid[idx] != old_p:
+                        # diff относительного оригинального положения
+                        orig_base = self._transform_orig_grid[idx]
+                        current = self._transform_grid[idx]
+                        diff = current - orig_base
+                        new_grid[idx] = new_p + diff
+                    else:
+                        new_grid[idx] = new_p
+            self._transform_grid = new_grid
+        self._transform_drag_start = screen_pos
+        self.update()
+
+    def _drag_grid_node(self, handle: int, screen_pos: QPoint) -> None:
+        """Перетаскивание внутреннего узла сетки DISTORT."""
+        if self._transform_grid is None or self._transform_drag_start is None:
+            return
+        z = self._zoom
+        ox = self._pan_offset.x()
+        oy = self._pan_offset.y()
+        pos_doc = QPointF((screen_pos.x() - ox) / z, (screen_pos.y() - oy) / z)
+        idx = handle - 100  # индекс от 0..15 (должен быть от 100+)
+        if 0 <= idx < 16:
+            self._transform_grid[idx] = pos_doc
         self._transform_drag_start = screen_pos
         self.update()
 
@@ -1937,9 +2027,17 @@ class Canvas(QWidget):
             self._transform_quad = [QPointF(r.topLeft()), QPointF(r.topRight()),
                                      QPointF(r.bottomRight()), QPointF(r.bottomLeft())]
             self._transform_orig_quad = [QPointF(p) for p in self._transform_quad]
+            if ttype == TransformType.DISTORT:
+                self._transform_grid = self._build_distort_grid(self._transform_quad)
+                self._transform_orig_grid = [QPointF(p) for p in self._transform_grid]
+            else:
+                self._transform_grid = None
+                self._transform_orig_grid = None
         else:
             self._transform_quad = None
             self._transform_orig_quad = None
+            self._transform_grid = None
+            self._transform_orig_grid = None
         self._transform_skew_x = 0.0
         self._transform_skew_y = 0.0
         self._transform_rotation = 0.0
@@ -1949,6 +2047,21 @@ class Canvas(QWidget):
         # Запустить анимацию "бегущих муравьёв"
         self._marching_ants_offset = 0
         self._marching_ants_timer.start()
+
+    @staticmethod
+    def _build_distort_grid(quad: list[QPointF]) -> list[QPointF]:
+        """Построить сетку 4×4 (16 узлов) по 4 углам quad (TL, TR, BR, BL)."""
+        tl, tr, br, bl = quad[0], quad[1], quad[2], quad[3]
+        nodes: list[QPointF] = []
+        for row in range(4):          # 0..3 сверху вниз
+            v = row / 3.0
+            for col in range(4):      # 0..3 слева направо
+                u = col / 3.0
+                top = tl + (tr - tl) * u
+                bot = bl + (br - bl) * u
+                p = top + (bot - top) * v
+                nodes.append(p)
+        return nodes
 
     def _exit_transform_mode(self, apply: bool = True) -> None:
         """Выйти из режима трансформации. Если apply — применить изменения к selection."""
@@ -1961,12 +2074,54 @@ class Canvas(QWidget):
             ttype = self._transform_type
             if ttype in (TransformType.DISTORT, TransformType.PERSPECTIVE) and self._transform_quad is not None and self._transform_orig_quad is not None:
                 if self.selection_path is not None and not self.selection_path.isEmpty() and self._transform_orig_path is not None:
-                    t = QTransform()
-                    QTransform.quadToQuad(
-                        QPolygonF([QPointF(p) for p in self._transform_orig_quad]),
-                        QPolygonF([QPointF(p) for p in self._transform_quad]), t)
-                    path = t.map(QPainterPath(self._transform_orig_path))
-                    self.selection_path = path
+                    if ttype == TransformType.DISTORT and self._transform_grid is not None and self._transform_orig_grid is not None:
+                        # Warp по сетке 3×3 ячеек: разбиваем selection_path на 9 частей
+                        path = QPainterPath()
+                        for row in range(3):   # 0..2
+                            for col in range(3):  # 0..2
+                                # Индексы 4 углов ячейки в сетке 4×4
+                                tl_i = row * 4 + col
+                                tr_i = row * 4 + col + 1
+                                bl_i = (row + 1) * 4 + col
+                                br_i = (row + 1) * 4 + col + 1
+                                src_quad = QPolygonF([
+                                    self._transform_orig_grid[tl_i],
+                                    self._transform_orig_grid[tr_i],
+                                    self._transform_orig_grid[br_i],
+                                    self._transform_orig_grid[bl_i],
+                                ])
+                                dst_quad = QPolygonF([
+                                    self._transform_grid[tl_i],
+                                    self._transform_grid[tr_i],
+                                    self._transform_grid[br_i],
+                                    self._transform_grid[bl_i],
+                                ])
+                                t = QTransform()
+                                if QTransform.quadToQuad(src_quad, dst_quad, t):
+                                    # Вырезаем часть исходного path в bounding rect этой ячейки
+                                    cell_rect = src_quad.boundingRect()
+                                    cell_path = QPainterPath()
+                                    cell_path.addRect(cell_rect)
+                                    clipped = self._transform_orig_path.intersected(cell_path)
+                                    if not clipped.isEmpty():
+                                        path.addPath(t.map(clipped))
+                        if not path.isEmpty():
+                            self.selection_path = path
+                        else:
+                            # fallback на quadToQuad
+                            t = QTransform()
+                            QTransform.quadToQuad(
+                                QPolygonF([QPointF(p) for p in self._transform_orig_quad]),
+                                QPolygonF([QPointF(p) for p in self._transform_quad]), t)
+                            self.selection_path = t.map(QPainterPath(self._transform_orig_path))
+                    else:
+                        # PERSPECTIVE или DISTORT без сетки
+                        t = QTransform()
+                        QTransform.quadToQuad(
+                            QPolygonF([QPointF(p) for p in self._transform_orig_quad]),
+                            QPolygonF([QPointF(p) for p in self._transform_quad]), t)
+                        path = t.map(QPainterPath(self._transform_orig_path))
+                        self.selection_path = path
                 xs = [p.x() for p in self._transform_quad]
                 ys = [p.y() for p in self._transform_quad]
                 self.selection = QRect(QPoint(int(min(xs)), int(min(ys))),
@@ -2069,9 +2224,17 @@ class Canvas(QWidget):
                 self._transform_quad = [QPointF(r.topLeft()), QPointF(r.topRight()),
                                          QPointF(r.bottomRight()), QPointF(r.bottomLeft())]
                 self._transform_orig_quad = [QPointF(p) for p in self._transform_quad]
+                if ttype == TransformType.DISTORT:
+                    self._transform_grid = self._build_distort_grid(self._transform_quad)
+                    self._transform_orig_grid = [QPointF(p) for p in self._transform_grid]
+                else:
+                    self._transform_grid = None
+                    self._transform_orig_grid = None
         else:
             self._transform_quad = None
             self._transform_orig_quad = None
+            self._transform_grid = None
+            self._transform_orig_grid = None
         self.update()
         ui_event("canvas.transform_type_switch", ttype=ttype)
 
@@ -2093,6 +2256,10 @@ class Canvas(QWidget):
         self._selecting = False
         self._drawing = False
         self._transform_saved_mask = None
+        self._transform_quad = None
+        self._transform_orig_quad = None
+        self._transform_grid = None
+        self._transform_orig_grid = None
         self.update()
 
     def _advance_marching_ants(self) -> None:
