@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QRect, QTimer, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QKeySequence, QPainter, QShortcut
+from PySide6.QtGui import QAction, QColor, QPainter
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
@@ -401,8 +401,10 @@ class ImageWindow(QMainWindow):
         self._set_ruler_origin(dx, dy)
 
     def _build_fullscreen_shortcut(self) -> None:
-        """Глобальный хоткей F11 для окна (работает при любом фокусе)."""
-        QShortcut(QKeySequence(Qt.Key_F11), self).activated.connect(self.toggle_fullscreen)
+        """Глобальный хоткей F11 не регистрируем: за него отвечает
+        ApplicationShortcut пункта меню главного окна (anna.ui.main_window),
+        иначе будут конфликты при фокусе в дочернем окне.
+        """
         from .zoom_utils import install_zoom_shortcuts
 
         install_zoom_shortcuts(self, self._zoom_in, self._zoom_out)

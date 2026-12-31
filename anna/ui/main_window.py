@@ -531,12 +531,14 @@ class MainWindow(QMainWindow):
         view_menu.addAction("Сохранить состояние", self._save_layout)
         view_menu.addSeparator()
         act_fs = QAction("Полноэкранный режим", self, checkable=True)
+        # ApplicationShortcut, чтобы F11 работал из любого дочернего окна
+        # (инструменты, доки, отдельные image_window), а не только при фокусе
+        # в главном окне.
+        act_fs.setShortcutContext(Qt.ApplicationShortcut)
         act_fs.setShortcut(QKeySequence(Qt.Key_F11))
         act_fs.triggered.connect(self.toggle_fullscreen)
         view_menu.addAction(act_fs)
         self._fullscreen_action = act_fs
-        self._fs_shortcut = QShortcut(QKeySequence(Qt.Key_F11), self)
-        self._fs_shortcut.activated.connect(self.toggle_fullscreen)
         from .zoom_utils import install_zoom_shortcuts
         install_zoom_shortcuts(self, self._zoom_in, self._zoom_out)
         # Screen modes: standard -> fullscreen with menu -> fullscreen
