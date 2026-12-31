@@ -1564,6 +1564,24 @@ class Canvas(QWidget):
         for hx, hy in handles:
             painter.drawRect(hx - half, hy - half, handle_size, handle_size)
 
+        # Подсказка: Enter/двойной клик — применить, Esc — отмена
+        painter.save()
+        painter.setPen(QColor(255, 255, 255, 220))
+        painter.setBrush(QColor(0, 0, 0, 140))
+        font = painter.font()
+        font.setPointSize(11)
+        painter.setFont(font)
+        hint = "Enter / \u2b07\u2b05  Применить   ESC \u2014 Отмена"
+        fm = painter.fontMetrics()
+        tw = fm.horizontalAdvance(hint)
+        th = fm.height()
+        margin = 12
+        hx = self.width() - tw - margin * 2
+        hy = self.height() - th - margin * 2
+        painter.drawRoundedRect(int(hx), int(hy), int(tw + margin * 2), int(th + margin * 2), 6, 6)
+        painter.drawText(int(hx + margin), int(hy + margin + fm.ascent()), hint)
+        painter.restore()
+
     def _paint_tool_preview(self, painter: QPainter) -> None:
         """Превью инструментов, пока нет готового выделения (в координатах экрана)."""
         z = self._zoom
