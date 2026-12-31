@@ -15,6 +15,7 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import QEvent, QTimer, Qt, QSize, QRect, QPoint
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -115,7 +116,7 @@ SHAPE_FORMS = [
 ]
 SHAPE_FORM_IDS = {f[0] for f in SHAPE_FORMS}
 
-BTN = 52
+BTN = 44
 PAD = 4
 SP = 6
 MIN_PER_ROW = 2
@@ -163,7 +164,7 @@ class _FlowWidget(QWidget):
         super().__init__(parent)
         self._items: list[QWidget] = []
         self._scroll = 0
-        self.setMinimumSize(BTN * MIN_PER_ROW + PAD * 2 + SP, BTN + SP + PAD * 2)
+        self.setMinimumSize(BTN * MIN_PER_ROW + PAD * 2 + SP, (BTN + SP) * 4 + PAD * 2)
 
     def addWidget(self, w: QWidget) -> None:  # noqa: N802
         w.setParent(self)
@@ -191,8 +192,29 @@ class _FlowWidget(QWidget):
         return max(1, math.ceil(len(self._items) / per)) if self._items else 1
 
     def content_height(self) -> int:
-        """Высота всего потока кнопок (для определения переполнения)."""
-        return self.rows() * (BTN + SP) + PAD * 2
+        """Реальная высота всего контента, с учётом сепараторов и отступов."""
+        if not self._items:
+            return PAD * 2
+        # Симулируем layout, как в _relayout
+        avail = self.width() if self.width() > 0 else 400
+        per = self._per_row(avail)
+        x, y = PAD, PAD // 2
+        col = 0
+        for item in self._items:
+            if isinstance(item, _GroupSeparator):
+                if col > 0:
+                    y += BTN + SP
+                    col = 0
+                y += item.height() + SP // 2
+                continue
+            if col >= per:
+                y += BTN + SP
+                col = 0
+            col += 1
+        # Последний ряд
+        if col > 0:
+            y += BTN + SP
+        return y + PAD // 2
 
     def max_scroll(self) -> int:
         return max(0, self.content_height() - self.height())
@@ -257,7 +279,8 @@ class _FlowWidget(QWidget):
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802
         w = BTN * MIN_PER_ROW + PAD * 2 + SP
-        h = (BTN + SP) + PAD * 2
+        # Минимум — 4 ряда, чтобы прокрутка работала при узкой панели
+        h = (BTN + SP) * 4 + PAD * 2
         return QSize(w, h)
 
 
@@ -348,21 +371,13 @@ class ToolButton(QToolButton):
             p.setBrush(fill)
             p.drawRoundedRect(r.adjusted(2, 2, -2, -2), 8, 8)
 
-        # Глиф (иконка)
-        icon_font = QFont(self.font().family(), 22)
+        # Глиф (иконка) — крупно по центру кнопки
+        icon_font = QFont(self.font().family(), 18)
         icon_font.setBold(True)
         p.setFont(icon_font)
         p.setPen(checked_text if is_checked else text_color)
-        icon_rect = QRect(0, 4, self.width(), self.height() - 16)
+        icon_rect = QRect(0, 0, self.width(), self.height())
         p.drawText(icon_rect, Qt.AlignCenter, self._glyph)
-
-        # Подпись под иконкой
-        label_font = QFont(self.font().family(), 8)
-        label_font.setBold(False)
-        p.setFont(label_font)
-        p.setPen(QColor("#aaaaaa") if not is_checked else QColor("#ffffff"))
-        label_rect = QRect(0, self.height() - 14, self.width(), 12)
-        p.drawText(label_rect, Qt.AlignCenter, self._label[:8])  # макс 8 символов
 
         p.end()
 
@@ -476,8 +491,9 @@ class ToolsPanel(QMainWindow):
     def __init__(self, canvas=None) -> None:
         # Qt.Tool: вспомогательное окно без записи в taskbar;
         # WindowStaysOnTopHint: всегда поверх главного окна.
-        super().__init__(None, Qt.Tool | Qt.WindowStaysOnTopHint)
+        super().__init__(None, Qt.Tool | Qt.WindowStaysOnTopHint | Qt.WindowTitleHint)
         self.setWindowTitle("Инструменты")
+        self.setWindowIcon(QIcon())
         # Панель не должна забирать активацию у окна документа: show()/raise_()
         # на Qt.Tool-окне иначе делают её активным окном, и клики по панелям
         # «Слои»/«История» (они внутри главного окна) не доходят до виджетов.
@@ -546,7 +562,7 @@ class ToolsPanel(QMainWindow):
         lay.addLayout(row_bottom)
 
         self.setCentralWidget(central)
-        self.setMinimumSize(BTN * MIN_PER_ROW + PAD * 2 + SP + 16, 200)
+        self.setMinimumSize(BTN * MIN_PER_ROW + PAD * 2 + SP + 16, 400)
         self.resize(560, 420)
 
         if canvas is not None:
