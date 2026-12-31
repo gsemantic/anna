@@ -74,6 +74,7 @@ TOOLS = [
 HIDDEN_TOOLS: set[str] = {
     "select_lasso", "select_poly_lasso", "select_magic_wand",
     "direct_select", "path_select",
+    "background_eraser", "magic_eraser",
 }
 
 TOOL_GROUPS: list[tuple[str, str]] = [
@@ -115,6 +116,39 @@ SHAPE_FORMS = [
     ("shape_hexagon", "⬡", "Шестиугольник", None),
 ]
 SHAPE_FORM_IDS = {f[0] for f in SHAPE_FORMS}
+
+# Формы инструмента «Исцеление» (Healing Brush / Patch / Move).
+HEAL_FORMS = [
+    ("heal_spot", "✚", "Точечное исцеление (J)", "J"),
+    ("heal_patch", "◐", "Заплатка", None),
+    ("heal_move", "↔", "Перемещение", None),
+]
+HEAL_FORM_IDS = {f[0] for f in HEAL_FORMS}
+
+# Формы инструмента «Палец / Размытие» (Smudge / Blur variants).
+BLUR_FORMS = [
+    ("finger", "👆", "Палец (R)", "R"),
+    ("blur", "◌", "Размытие", None),
+    ("blur_gaussian", "◎", "Гауссово размытие", None),
+    ("blur_motion", "↗", "Размытие в движении", None),
+    ("blur_radial", "✺", "Радиальное размытие", None),
+]
+BLUR_FORM_IDS = {f[0] for f in BLUR_FORMS}
+
+# Формы инструмента «Ластик» (Eraser / Background Eraser / Magic Eraser).
+ERASER_FORMS = [
+    ("eraser", "▱", "Ластик (E)", "E"),
+    ("background_eraser", "⌫", "Фоновый ластик", None),
+    ("magic_eraser", "✨", "Волшебный ластик", None),
+]
+ERASER_FORM_IDS = {f[0] for f in ERASER_FORMS}
+
+# Формы инструмента «Штамп» (Clone Stamp / Pattern Stamp).
+CLONE_FORMS = [
+    ("clone", "⬜", "Штамп (S)", "S"),
+    ("clone_pattern", "▦", "Узорный штамп", None),
+]
+CLONE_FORM_IDS = {f[0] for f in CLONE_FORMS}
 
 BTN = 44
 PAD = 4
@@ -527,6 +561,18 @@ class ToolsPanel(QMainWindow):
         self._current_shape_form = get_settings().get("last_session.shape_form", "shape_rect")
         if self._current_shape_form not in SHAPE_FORM_IDS:
             self._current_shape_form = "shape_rect"
+        self._current_heal_form = get_settings().get("last_session.heal_form", "heal_spot")
+        if self._current_heal_form not in HEAL_FORM_IDS:
+            self._current_heal_form = "heal_spot"
+        self._current_blur_form = get_settings().get("last_session.blur_form", "finger")
+        if self._current_blur_form not in BLUR_FORM_IDS:
+            self._current_blur_form = "finger"
+        self._current_eraser_form = get_settings().get("last_session.eraser_form", "eraser")
+        if self._current_eraser_form not in ERASER_FORM_IDS:
+            self._current_eraser_form = "eraser"
+        self._current_clone_form = get_settings().get("last_session.clone_form", "clone")
+        if self._current_clone_form not in CLONE_FORM_IDS:
+            self._current_clone_form = "clone"
         self._group = QButtonGroup(self)
         self._group.setExclusive(True)
         self._tolerance_widgets: list[QWidget] = []  # инициализация до _build_buttons
@@ -629,8 +675,16 @@ class ToolsPanel(QMainWindow):
             return
         if key == "select":
             key = self._current_select_form
-        if key == "shape":
+        elif key == "shape":
             key = self._current_shape_form
+        elif key == "heal":
+            key = self._current_heal_form
+        elif key == "blur":
+            key = self._current_blur_form
+        elif key == "eraser":
+            key = self._current_eraser_form
+        elif key == "clone":
+            key = self._current_clone_form
         if self._canvas is not None:
             self._canvas.set_tool(key)
         self._sync_active(key)
@@ -643,6 +697,18 @@ class ToolsPanel(QMainWindow):
             return
         if key in SHAPE_FORM_IDS:
             self._select_shape_form(key)
+            return
+        if key in HEAL_FORM_IDS:
+            self._select_heal_form(key)
+            return
+        if key in BLUR_FORM_IDS:
+            self._select_blur_form(key)
+            return
+        if key in ERASER_FORM_IDS:
+            self._select_eraser_form(key)
+            return
+        if key in CLONE_FORM_IDS:
+            self._select_clone_form(key)
             return
         self._select_tool(key)
 
@@ -670,6 +736,50 @@ class ToolsPanel(QMainWindow):
             btn = self._buttons.get("shape")
             if btn is not None:
                 glyph = next((f[1] for f in SHAPE_FORMS if f[0] == key), btn.text())
+                btn.setText(glyph)
+                btn._glyph = glyph
+                btn.blockSignals(True)
+                btn.setChecked(True)
+                btn.blockSignals(False)
+            combo_key = key
+        elif key in HEAL_FORM_IDS:
+            self._current_heal_form = key
+            btn = self._buttons.get("heal")
+            if btn is not None:
+                glyph = next((f[1] for f in HEAL_FORMS if f[0] == key), btn.text())
+                btn.setText(glyph)
+                btn._glyph = glyph
+                btn.blockSignals(True)
+                btn.setChecked(True)
+                btn.blockSignals(False)
+            combo_key = key
+        elif key in BLUR_FORM_IDS:
+            self._current_blur_form = key
+            btn = self._buttons.get("blur")
+            if btn is not None:
+                glyph = next((f[1] for f in BLUR_FORMS if f[0] == key), btn.text())
+                btn.setText(glyph)
+                btn._glyph = glyph
+                btn.blockSignals(True)
+                btn.setChecked(True)
+                btn.blockSignals(False)
+            combo_key = key
+        elif key in ERASER_FORM_IDS:
+            self._current_eraser_form = key
+            btn = self._buttons.get("eraser")
+            if btn is not None:
+                glyph = next((f[1] for f in ERASER_FORMS if f[0] == key), btn.text())
+                btn.setText(glyph)
+                btn._glyph = glyph
+                btn.blockSignals(True)
+                btn.setChecked(True)
+                btn.blockSignals(False)
+            combo_key = key
+        elif key in CLONE_FORM_IDS:
+            self._current_clone_form = key
+            btn = self._buttons.get("clone")
+            if btn is not None:
+                glyph = next((f[1] for f in CLONE_FORMS if f[0] == key), btn.text())
                 btn.setText(glyph)
                 btn._glyph = glyph
                 btn.blockSignals(True)
@@ -727,6 +837,74 @@ class ToolsPanel(QMainWindow):
             self._canvas.set_tool(form_id)
         self._sync_active(form_id)
 
+    def _select_heal_form(self, form_id: str) -> None:
+        if form_id not in HEAL_FORM_IDS:
+            return
+        self._current_heal_form = form_id
+        try:
+            get_settings().set("last_session.heal_form", form_id)
+        except Exception:
+            pass
+        btn = self._buttons.get("heal")
+        if btn is not None:
+            glyph = next((f[1] for f in HEAL_FORMS if f[0] == form_id), btn.text())
+            btn.setText(glyph)
+            btn._glyph = glyph
+        if self._canvas is not None:
+            self._canvas.set_tool(form_id)
+        self._sync_active(form_id)
+
+    def _select_blur_form(self, form_id: str) -> None:
+        if form_id not in BLUR_FORM_IDS:
+            return
+        self._current_blur_form = form_id
+        try:
+            get_settings().set("last_session.blur_form", form_id)
+        except Exception:
+            pass
+        btn = self._buttons.get("blur")
+        if btn is not None:
+            glyph = next((f[1] for f in BLUR_FORMS if f[0] == form_id), btn.text())
+            btn.setText(glyph)
+            btn._glyph = glyph
+        if self._canvas is not None:
+            self._canvas.set_tool(form_id)
+        self._sync_active(form_id)
+
+    def _select_eraser_form(self, form_id: str) -> None:
+        if form_id not in ERASER_FORM_IDS:
+            return
+        self._current_eraser_form = form_id
+        try:
+            get_settings().set("last_session.eraser_form", form_id)
+        except Exception:
+            pass
+        btn = self._buttons.get("eraser")
+        if btn is not None:
+            glyph = next((f[1] for f in ERASER_FORMS if f[0] == form_id), btn.text())
+            btn.setText(glyph)
+            btn._glyph = glyph
+        if self._canvas is not None:
+            self._canvas.set_tool(form_id)
+        self._sync_active(form_id)
+
+    def _select_clone_form(self, form_id: str) -> None:
+        if form_id not in CLONE_FORM_IDS:
+            return
+        self._current_clone_form = form_id
+        try:
+            get_settings().set("last_session.clone_form", form_id)
+        except Exception:
+            pass
+        btn = self._buttons.get("clone")
+        if btn is not None:
+            glyph = next((f[1] for f in CLONE_FORMS if f[0] == form_id), btn.text())
+            btn.setText(glyph)
+            btn._glyph = glyph
+        if self._canvas is not None:
+            self._canvas.set_tool(form_id)
+        self._sync_active(form_id)
+
     def _attach_select_menu(self, btn) -> None:
         menu = QMenu(btn)
         # Стиль в стиле Photoshop
@@ -744,7 +922,7 @@ class ToolsPanel(QMainWindow):
             act.triggered.connect(lambda _=False, fid=form_id: self._select_form(fid))
         btn._popup_menu = menu
         btn.setMenu(menu)
-        btn.setPopupMode(QToolButton.MenuButtonPopup)
+        btn.setPopupMode(QToolButton.InstantPopup)
 
     def _attach_shape_menu(self, btn) -> None:
         menu = QMenu(btn)
@@ -761,7 +939,75 @@ class ToolsPanel(QMainWindow):
                 act.setShortcutVisibleInContextMenu(True)
             act.triggered.connect(lambda _=False, fid=form_id: self._select_shape_form(fid))
         btn.setMenu(menu)
-        btn.setPopupMode(QToolButton.MenuButtonPopup)
+        btn.setPopupMode(QToolButton.InstantPopup)
+
+    def _attach_heal_menu(self, btn) -> None:
+        menu = QMenu(btn)
+        menu.setStyleSheet(
+            "QMenu { background: #2a2a2a; border: 1px solid #555; padding: 4px; }"
+            "QMenu::item { padding: 6px 24px 6px 12px; border-radius: 4px; color: #ccc; }"
+            "QMenu::item:selected { background: #4a8cf7; color: #fff; }"
+        )
+        for form_id, glyph, title, shortcut in HEAL_FORMS:
+            act = menu.addAction(str(glyph) + " " + str(title))
+            if shortcut:
+                from PySide6.QtGui import QKeySequence
+                act.setShortcut(QKeySequence(shortcut))
+                act.setShortcutVisibleInContextMenu(True)
+            act.triggered.connect(lambda _=False, fid=form_id: self._select_heal_form(fid))
+        btn.setMenu(menu)
+        btn.setPopupMode(QToolButton.InstantPopup)
+
+    def _attach_blur_menu(self, btn) -> None:
+        menu = QMenu(btn)
+        menu.setStyleSheet(
+            "QMenu { background: #2a2a2a; border: 1px solid #555; padding: 4px; }"
+            "QMenu::item { padding: 6px 24px 6px 12px; border-radius: 4px; color: #ccc; }"
+            "QMenu::item:selected { background: #4a8cf7; color: #fff; }"
+        )
+        for form_id, glyph, title, shortcut in BLUR_FORMS:
+            act = menu.addAction(str(glyph) + " " + str(title))
+            if shortcut:
+                from PySide6.QtGui import QKeySequence
+                act.setShortcut(QKeySequence(shortcut))
+                act.setShortcutVisibleInContextMenu(True)
+            act.triggered.connect(lambda _=False, fid=form_id: self._select_blur_form(fid))
+        btn.setMenu(menu)
+        btn.setPopupMode(QToolButton.InstantPopup)
+
+    def _attach_eraser_menu(self, btn) -> None:
+        menu = QMenu(btn)
+        menu.setStyleSheet(
+            "QMenu { background: #2a2a2a; border: 1px solid #555; padding: 4px; }"
+            "QMenu::item { padding: 6px 24px 6px 12px; border-radius: 4px; color: #ccc; }"
+            "QMenu::item:selected { background: #4a8cf7; color: #fff; }"
+        )
+        for form_id, glyph, title, shortcut in ERASER_FORMS:
+            act = menu.addAction(str(glyph) + " " + str(title))
+            if shortcut:
+                from PySide6.QtGui import QKeySequence
+                act.setShortcut(QKeySequence(shortcut))
+                act.setShortcutVisibleInContextMenu(True)
+            act.triggered.connect(lambda _=False, fid=form_id: self._select_eraser_form(fid))
+        btn.setMenu(menu)
+        btn.setPopupMode(QToolButton.InstantPopup)
+
+    def _attach_clone_menu(self, btn) -> None:
+        menu = QMenu(btn)
+        menu.setStyleSheet(
+            "QMenu { background: #2a2a2a; border: 1px solid #555; padding: 4px; }"
+            "QMenu::item { padding: 6px 24px 6px 12px; border-radius: 4px; color: #ccc; }"
+            "QMenu::item:selected { background: #4a8cf7; color: #fff; }"
+        )
+        for form_id, glyph, title, shortcut in CLONE_FORMS:
+            act = menu.addAction(str(glyph) + " " + str(title))
+            if shortcut:
+                from PySide6.QtGui import QKeySequence
+                act.setShortcut(QKeySequence(shortcut))
+                act.setShortcutVisibleInContextMenu(True)
+            act.triggered.connect(lambda _=False, fid=form_id: self._select_clone_form(fid))
+        btn.setMenu(menu)
+        btn.setPopupMode(QToolButton.InstantPopup)
 
     def _set_brush_size(self, v: int) -> None:
         if self._canvas is not None:
@@ -1010,6 +1256,22 @@ class ToolsPanel(QMainWindow):
                     cur = self._current_shape_form
                     cur_glyph = next((f[1] for f in SHAPE_FORMS if f[0] == cur), glyph)
                     btn = ToolButton(cur_glyph, tip, shortcut, self.flow)
+                elif key == "heal":
+                    cur = self._current_heal_form
+                    cur_glyph = next((f[1] for f in HEAL_FORMS if f[0] == cur), glyph)
+                    btn = ToolButton(cur_glyph, tip, shortcut, self.flow)
+                elif key == "blur":
+                    cur = self._current_blur_form
+                    cur_glyph = next((f[1] for f in BLUR_FORMS if f[0] == cur), glyph)
+                    btn = ToolButton(cur_glyph, tip, shortcut, self.flow)
+                elif key == "eraser":
+                    cur = self._current_eraser_form
+                    cur_glyph = next((f[1] for f in ERASER_FORMS if f[0] == cur), glyph)
+                    btn = ToolButton(cur_glyph, tip, shortcut, self.flow)
+                elif key == "clone":
+                    cur = self._current_clone_form
+                    cur_glyph = next((f[1] for f in CLONE_FORMS if f[0] == cur), glyph)
+                    btn = ToolButton(cur_glyph, tip, shortcut, self.flow)
                 else:
                     btn = ToolButton(glyph, tip, shortcut, self.flow)
                 btn.clicked.connect(lambda _=False, k=key: self._select_tool(k))
@@ -1021,10 +1283,18 @@ class ToolsPanel(QMainWindow):
         for key_or_none, w in widgets:
             self.flow.addWidget(w)
             if isinstance(w, ToolButton):
-                if w._glyph == "⬛":  # select
+                if key_or_none == "select":
                     self._attach_select_menu(w)
-                elif w._glyph == "▣":  # shape
+                elif key_or_none == "shape":
                     self._attach_shape_menu(w)
+                elif key_or_none == "heal":
+                    self._attach_heal_menu(w)
+                elif key_or_none == "blur":
+                    self._attach_blur_menu(w)
+                elif key_or_none == "eraser":
+                    self._attach_eraser_menu(w)
+                elif key_or_none == "clone":
+                    self._attach_clone_menu(w)
 
         # Синхронизируем активный инструмент
         if self._canvas is not None:
@@ -1051,9 +1321,17 @@ class ToolsPanel(QMainWindow):
             items = items + [f[0] for f in SELECT_FORMS]
         if "shape" in self._active_tools:
             items = items + [f[0] for f in SHAPE_FORMS]
+        if "heal" in self._active_tools:
+            items = items + [f[0] for f in HEAL_FORMS]
+        if "blur" in self._active_tools:
+            items = items + [f[0] for f in BLUR_FORMS if f[0] not in items]
+        if "eraser" in self._active_tools:
+            items = items + [f[0] for f in ERASER_FORMS if f[0] not in items]
+        if "clone" in self._active_tools:
+            items = items + [f[0] for f in CLONE_FORMS if f[0] not in items]
         self.tools.addItems(items)
         # Восстанавливаем текущий, если он ещё в списке
-        if current in self._active_tools:
+        if current in items:
             self.tools.setCurrentText(current)
         elif self._active_tools:
             first = next(iter(self._active_tools))
