@@ -777,10 +777,15 @@ class Canvas(QWidget):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        if self.document and self._pixmap is None:
+        if not self.document:
+            self.update()
+            return
+        # При первом показе виджет ещё может иметь нулевой/мусорный размер —
+        # откладываем подгонку до первого валидного resize.
+        if event.oldSize().isValid() and not event.oldSize().isEmpty():
             self._fit_to_view()
         else:
-            self.update()
+            QTimer.singleShot(0, self._fit_to_view)
 
     def set_zoom(self, z: float) -> None:
         self._zoom = max(0.1, min(8.0, z))
