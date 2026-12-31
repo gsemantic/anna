@@ -37,38 +37,57 @@ from ..core.settings import get_settings
 from ..core.brush import BrushPreset, all_presets, apply_preset, save_user_presets, load_user_presets
 
 # Полный набор инструментов в стиле Photoshop
-# (id, glyph/unicode, tooltip, shortcut)
+# (id, glyph/unicode, tooltip, shortcut, group_id)
 TOOLS = [
-    # Выделение (единый инструмент с выбором формы)
-    ("select", "⬛", "Выделение", "M"),
-    ("crop", "✂", "Обрезка по выделению (C)", "C"),
-    # Ретушь / рисование
-    ("brush", "✎", "Кисть (B)", "B"),
-    ("eraser", "▱", "Ластик (E)", "E"),
-    ("background_eraser", "⌫", "Фоновый ластик", None),
-    ("magic_eraser", "✨", "Волшебный ластик", None),
-    ("heal", "✚", "Исцеление / Spot Healing (J)", "J"),
-    ("clone", "⬜", "Штамп / Клонирование (S)", "S"),
-    ("blur", "👆", "Палец / Размытие (R)", "R"),
-    ("dodge", "☀", "Осветление (O)", "O"),
-    ("burn", "🌑", "Затемнение (Shift+O)", "Shift+O"),
-    ("sponge", "🧽", "Губка (Alt+O)", None),
-    # Вектор / текст / фигуры
-    ("pen", "✒", "Перо / Контуры (P)", "P"),
-    ("contour", "◇", "Контур по узлам (замыкание + скругление)", None),
-    ("text", "T", "Текст (T)", "T"),
-    ("shape", "▣", "Фигуры: прямоуг./линия/эллипс (U)", "U"),
-    ("direct_select", "⬚", "Прямое выделение контура (A)", "A"),
-    ("path_select", "⬚", "Выделение контура (A)", None),
-    ("vector_node_edit", "⏣", "Узловое редактирование контура (N)", "N"),
-    # Цвет
-    ("picker", "◉", "Пипетка (I)", "I"),
-    ("paint_bucket", "🪣", "Заливка / Вёдро (G)", "G"),
-    ("gradient", "⌂", "Градиент (Shift+G)", "Shift+G"),
-    # Навигация
-    ("hand", "✋", "Рука / Перетаскивание (Space)", "Space"),
-    ("zoom", "🔍", "Лупа / Масштаб (Z)", "Z"),
+    # ── selection ──
+    ("select", "⬛", "Выделение (M)", "M", "selection"),
+    ("crop", "✂", "Обрезка (C)", "C", "selection"),
+    # ── retouch ──
+    ("clone", "⬜", "Штамп / Клонирование (S)", "S", "retouch"),
+    ("heal", "✚", "Исцеление (J)", "J", "retouch"),
+    ("blur", "👆", "Палец / Размытие (R)", "R", "retouch"),
+    ("dodge", "☀", "Осветление (O)", "O", "retouch"),
+    ("burn", "🌑", "Затемнение (Shift+O)", "Shift+O", "retouch"),
+    ("sponge", "🧽", "Губка", None, "retouch"),
+    # ── paint ──
+    ("brush", "✎", "Кисть (B)", "B", "paint"),
+    ("eraser", "▱", "Ластик (E)", "E", "paint"),
+    ("background_eraser", "⌫", "Фоновый ластик", None, "paint"),
+    ("magic_eraser", "✨", "Волшебный ластик", None, "paint"),
+    ("paint_bucket", "🪣", "Заливка (G)", "G", "paint"),
+    ("gradient", "⌂", "Градиент (Shift+G)", "Shift+G", "paint"),
+    ("picker", "◉", "Пипетка (I)", "I", "paint"),
+    # ── vector ──
+    ("pen", "✒", "Перо / Контуры (P)", "P", "vector"),
+    ("contour", "◇", "Контур по узлам", None, "vector"),
+    ("text", "T", "Текст (T)", "T", "vector"),
+    ("shape", "▣", "Фигуры (U)", "U", "vector"),
+    ("direct_select", "⬚", "Прямое выделение (A)", "A", "vector"),
+    ("path_select", "⬚", "Выделение контура", None, "vector"),
+    ("vector_node_edit", "⏣", "Узловое редактирование (N)", "N", "vector"),
+    # ── view ──
+    ("hand", "✋", "Рука / Перетаскивание (Space)", "Space", "view"),
+    ("zoom", "🔍", "Лупа / Масштаб (Z)", "Z", "view"),
 ]
+
+HIDDEN_TOOLS: set[str] = {
+    "select_lasso", "select_poly_lasso", "select_magic_wand",
+    "direct_select", "path_select",
+}
+
+TOOL_GROUPS: list[tuple[str, str]] = [
+    ("selection", "ВЫДЕЛЕНИЕ"),
+    ("retouch",   "РЕТУШЬ"),
+    ("paint",     "РИСОВАНИЕ"),
+    ("vector",    "ВЕКТОР"),
+    ("view",      "НАВИГАЦИЯ"),
+]
+
+GROUP_MAP: dict[str, list[tuple]] = {
+    gid: [t for t in TOOLS if t[4] == gid and t[0] not in HIDDEN_TOOLS]
+    for gid, _ in TOOL_GROUPS
+}
+ALL_TOOL_IDS: list[str] = [t[0] for t in TOOLS]
 
 
 # Формы инструмента «Выделение» (единая кнопка с попапом выбора формы).
@@ -96,16 +115,39 @@ SHAPE_FORMS = [
 ]
 SHAPE_FORM_IDS = {f[0] for f in SHAPE_FORMS}
 
-# Группы для меню «Инструменты панели» (вложенные подменю).
-# Инструменты из групп отображаются внутри подменю, остальные — в корне.
-# Формат: (название_подменю, [список tool_id])
-TOOL_GROUPS = [
-]
-
-BTN = 56
-PAD = 6
-SP = 8
+BTN = 52
+PAD = 4
+SP = 6
 MIN_PER_ROW = 2
+
+
+class _GroupSeparator(QWidget):
+    """Горизонтальный разделитель между группами инструментов.
+
+    Тонкая линия + метка группы тёмным шрифтом.
+    Занимает полную ширину ряда.
+    """
+
+    def __init__(self, label: str, parent=None) -> None:
+        super().__init__(parent)
+        self._label = label
+        self.setFixedHeight(24)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        from PySide6.QtGui import QPainter, QFont, QColor, QPen, QFontDatabase
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = self.rect()
+        p.setPen(QPen(QColor("#555555"), 1))
+        p.drawLine(r.left() + 8, r.top() + 4, r.right() - 8, r.top() + 4)
+        font = QFont(QFontDatabase.systemFont(QFontDatabase.GeneralFont).family(), 8)
+        font.setBold(True)
+        p.setFont(font)
+        p.setPen(QColor("#777777"))
+        p.drawText(r.adjusted(10, 6, -10, 0), Qt.AlignLeft | Qt.AlignTop, self._label)
+        p.end()
 
 
 class _FlowWidget(QWidget):
@@ -114,6 +156,7 @@ class _FlowWidget(QWidget):
     Позиции детей вычисляются и применяются через setGeometry() в
     resizeEvent — без удаления/пересоздания вложенных layout'ов, что раньше
     вызывало лавину рекурсивных перестроек при каждом изменении размера.
+    Поддерживает _GroupSeparator (занимает всю ширину ряда).
     """
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -125,6 +168,13 @@ class _FlowWidget(QWidget):
     def addWidget(self, w: QWidget) -> None:  # noqa: N802
         w.setParent(self)
         self._items.append(w)
+        w.show()
+        self._relayout()
+
+    def insertWidget(self, w: QWidget, index: int) -> None:
+        """Вставить виджет на конкретную позицию."""
+        w.setParent(self)
+        self._items.insert(index, w)
         w.show()
         self._relayout()
 
@@ -159,18 +209,37 @@ class _FlowWidget(QWidget):
         return self._scroll
 
     def _relayout(self) -> None:
-        """Разложить кнопки потоком: заполняем ряд, затем переносим вниз."""
+        """Разложить кнопки потоком: заполняем ряд, затем переносим вниз.
+
+        _GroupSeparator занимает всю ширину ряда и всегда начинает новую
+        строку (сбрасывает x на PAD и счётчик ряда).
+        """
         if not self._items:
             return
         avail = self.width()
         per = self._per_row(avail)
         x, y = PAD, PAD // 2 - self._scroll
-        for i, item in enumerate(self._items):
-            if i and i % per == 0:
+        col = 0
+        for item in self._items:
+            if isinstance(item, _GroupSeparator):
+                # Завершаем текущий ряд, если он не пуст
+                if col > 0:
+                    y += BTN + SP
+                    col = 0
+                    x = PAD
+                # Сепаратор — на всю ширину ряда, всегда с новой строки.
+                item.setGeometry(QRect(PAD, y, avail - PAD * 2, item.height()))
+                y += item.height() + SP // 2
+                x = PAD
+                col = 0
+                continue
+            if col >= per:
                 x = PAD
                 y += BTN + SP
+                col = 0
             item.setGeometry(QRect(x, y, BTN, BTN))
             x += BTN + SP
+            col += 1
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -193,55 +262,144 @@ class _FlowWidget(QWidget):
 
 
 class ToolButton(QToolButton):
-    """Крупная квадратная чекбокс-кнопка с пиктограммой и tooltip."""
+    """Кнопка инструмента в стиле Photoshop: иконка + подпись снизу.
+
+    - Checkable, без фокуса, курсор-рука.
+    - Скруглённые углы (border-radius: 8), тень при ховере.
+    - Двухстрочная подпись: глиф (24px) + текст (9px).
+    - CSS-анимация через transition (Qt поддерживает не все, но
+      background/border переключаются мгновенно).
+    """
 
     def __init__(self, glyph: str, tip: str, shortcut: str, parent=None) -> None:
         super().__init__(parent)
         self._glyph = glyph
-        self.setText(glyph)
+        self._label = tip.split(" (")[0].split(" [")[0]  # чистый текст без шортката
         self.setCheckable(True)
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.NoFocus)
         self.setFixedSize(BTN, BTN)
         # Подсказки должны работать и при неактивном окне панели.
         self.setAttribute(Qt.WA_AlwaysShowToolTips, True)
-        # Всплывающая текстовая подсказка (tooltip)
         full_tip = f"{tip}  [{shortcut}]" if shortcut else tip
         self.setToolTip(full_tip)
-        # Расширенная подсказка (QWhatsThis) — показывается по ? в меню
         whats = f"<b>{tip}</b><br>Горячая клавиша: {shortcut}" if shortcut else f"<b>{tip}</b>"
         self.setWhatsThis(whats)
         self.setObjectName("tool_btn")
-        from PySide6.QtGui import QFont
+
+        # Ховер-таймер для анимации фона
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setSingleShot(True)
+        self._hover_timer.setInterval(30)
+        self._hover_timer.timeout.connect(self.update)
+        self._hover = False
 
         f = self.font()
         f.setPointSize(max(18, f.pointSize() + 8))
         f.setBold(True)
         self.setFont(f)
 
+    def paintEvent(self, event) -> None:  # noqa: N802
+        """Отрисовка: фон (скруглённый) + глиф + подпись."""
+        from PySide6.QtGui import QPainter, QFont, QColor, QPen, QBrush
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = self.rect()
+
+        # Цвета из темы (берём из панели, если есть)
+        palette = self.palette()
+        bg_color = QColor("#2b2b2b")  # fallback
+        accent_color = QColor("#4a8cf7")
+        text_color = QColor("#cccccc")
+        checked_color = QColor(accent_color)
+        checked_text = QColor("#ffffff")
+        # Пробуем взять из palette
+        if self.parent() and hasattr(self.parent(), '_surface_alt'):
+            bg_color = QColor(self.parent()._surface_alt)
+            text_color = QColor(self.parent()._text_color)
+            accent_color = QColor(self.parent()._accent_color)
+            checked_color = accent_color
+            checked_text = QColor(self.parent()._accent_text_color)
+
+        is_checked = self.isChecked()
+        is_hover = self._hover or self.underMouse()
+
+        # Фон
+        if is_checked:
+            fill = checked_color
+        elif is_hover:
+            fill = QColor(accent_color.red(), accent_color.green(), accent_color.blue(), 80)
+        else:
+            fill = bg_color
+
+        # Тень при ховере
+        if is_hover and not is_checked:
+            p.setPen(QPen(QColor(accent_color.red(), accent_color.green(), accent_color.blue(), 60), 2))
+            p.setBrush(fill)
+            p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 8, 8)
+            # Внешнее свечение
+            p.setPen(QPen(QColor(accent_color.red(), accent_color.green(), accent_color.blue(), 30), 3))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(r.adjusted(0, 0, -1, -1), 9, 9)
+        else:
+            border = checked_color if is_checked else QColor("#444444")
+            p.setPen(QPen(border, 2 if is_checked else 1))
+            p.setBrush(fill)
+            p.drawRoundedRect(r.adjusted(2, 2, -2, -2), 8, 8)
+
+        # Глиф (иконка)
+        icon_font = QFont(self.font().family(), 22)
+        icon_font.setBold(True)
+        p.setFont(icon_font)
+        p.setPen(checked_text if is_checked else text_color)
+        icon_rect = QRect(0, 4, self.width(), self.height() - 16)
+        p.drawText(icon_rect, Qt.AlignCenter, self._glyph)
+
+        # Подпись под иконкой
+        label_font = QFont(self.font().family(), 8)
+        label_font.setBold(False)
+        p.setFont(label_font)
+        p.setPen(QColor("#aaaaaa") if not is_checked else QColor("#ffffff"))
+        label_rect = QRect(0, self.height() - 14, self.width(), 12)
+        p.drawText(label_rect, Qt.AlignCenter, self._label[:8])  # макс 8 символов
+
+        p.end()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hover = True
+        self._hover_timer.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover = False
+        self._hover_timer.start()
+        super().leaveEvent(event)
+
+    def changeEvent(self, event) -> None:
+        if event.type() == QEvent.PaletteChange:
+            self.update()
+        super().changeEvent(event)
+
     def apply_theme(self, accent: str, accent_text: str, surface_alt: str,
                     border: str, text: str) -> None:
-        self.setStyleSheet(
-            f"QToolButton#tool_btn {{"
-            f"  background: {surface_alt}; color: {text};"
-            f"  border: 2px solid {border}; border-radius: 10px;}} "
-            f"QToolButton#tool_btn:hover {{"
-            f"  background: {accent}; color: {accent_text};}} "
-            f"QToolButton#tool_btn:checked {{"
-            f"  background: {accent}; color: {accent_text};"
-            f"  border: 3px solid {accent}; font-weight: bold;}}"
-        )
+        """Сохраняем цвета темы для paintEvent."""
+        self._accent = accent
+        self._accent_text = accent_text
+        self._surface_alt = surface_alt
+        self._border = border
+        self._text = text
+        self.update()
 
 
 class _OverflowMarker(QWidget):
-    """Нижний маркер переполнения: полоса-«захват».
+    """Нижний маркер: тонкая полоса с точками-захватами.
 
-    - Перетаскивание вверх/вниз меняет высоту окна панели (как нижняя
-      граница окна), чтобы освободить место для кнопок.
-    - Колесо / клик прокручивает поток, если кнопок больше, чем помещается.
+    - Перетаскивание вверх/вниз меняет высоту окна панели.
+    - При ховере точки подсвечиваются.
     """
 
-    H = 10
+    H = 8
 
     def __init__(self, panel: "ToolsPanel") -> None:
         super().__init__(panel)
@@ -257,16 +415,21 @@ class _OverflowMarker(QWidget):
         from PySide6.QtGui import QColor, QPainter
 
         p = QPainter(self)
-        color = QColor(self.panel._marker_color)
-        color.setAlpha(220 if self._hover else 160)
-        p.fillRect(self.rect(), color)
-        # Три точки-«захвата» по центру
-        p.setBrush(QColor("#ffffff"))
-        p.setPen(Qt.NoPen)
+        p.setRenderHint(QPainter.Antialiasing)
+        # Полупрозрачный фон
+        bg = QColor("#1a1a1a")
+        bg.setAlpha(120)
+        p.fillRect(self.rect(), bg)
+
+        # Три точки по центру
         cy = self.height() // 2
         cx = self.width() // 2
-        for dx in (-8, 0, 8):
-            p.drawEllipse(cx + dx - 1, cy - 1, 3, 3)
+        dot_color = QColor("#888888")
+        dot_color.setAlpha(200 if self._hover else 120)
+        p.setBrush(dot_color)
+        p.setPen(Qt.NoPen)
+        for dx in (-10, 0, 10):
+            p.drawRoundedRect(cx + dx - 2, cy - 1, 4, 3, 2, 2)
 
     def enterEvent(self, event) -> None:  # noqa: N802
         self._hover = True
@@ -550,11 +713,18 @@ class ToolsPanel(QMainWindow):
 
     def _attach_select_menu(self, btn) -> None:
         menu = QMenu(btn)
+        # Стиль в стиле Photoshop
+        menu.setStyleSheet(
+            "QMenu { background: #2a2a2a; border: 1px solid #555; padding: 4px; }"
+            "QMenu::item { padding: 6px 24px 6px 12px; border-radius: 4px; color: #ccc; }"
+            "QMenu::item:selected { background: #4a8cf7; color: #fff; }"
+        )
         for form_id, glyph, title, shortcut in SELECT_FORMS:
             act = menu.addAction(str(glyph) + " " + str(title))
             if shortcut:
                 from PySide6.QtGui import QKeySequence
                 act.setShortcut(QKeySequence(shortcut))
+                act.setShortcutVisibleInContextMenu(True)
             act.triggered.connect(lambda _=False, fid=form_id: self._select_form(fid))
         btn._popup_menu = menu
         btn.setMenu(menu)
@@ -562,11 +732,17 @@ class ToolsPanel(QMainWindow):
 
     def _attach_shape_menu(self, btn) -> None:
         menu = QMenu(btn)
+        menu.setStyleSheet(
+            "QMenu { background: #2a2a2a; border: 1px solid #555; padding: 4px; }"
+            "QMenu::item { padding: 6px 24px 6px 12px; border-radius: 4px; color: #ccc; }"
+            "QMenu::item:selected { background: #4a8cf7; color: #fff; }"
+        )
         for form_id, glyph, title, shortcut in SHAPE_FORMS:
             act = menu.addAction(str(glyph) + " " + str(title))
             if shortcut:
                 from PySide6.QtGui import QKeySequence
                 act.setShortcut(QKeySequence(shortcut))
+                act.setShortcutVisibleInContextMenu(True)
             act.triggered.connect(lambda _=False, fid=form_id: self._select_shape_form(fid))
         btn.setMenu(menu)
         btn.setPopupMode(QToolButton.MenuButtonPopup)
@@ -782,11 +958,10 @@ class ToolsPanel(QMainWindow):
     # --- управление набором активных инструментов ---
 
     def _build_buttons(self) -> None:
-        """Перестроить кнопки в flow по _active_tools."""
+        """Перестроить кнопки в flow по _active_tools, с группами и разделителями."""
         # Удаляем старые кнопки из flow и из QButtonGroup синхронно
         for btn in list(self._buttons.values()):
             self._group.removeButton(btn)
-            # Убираем из flow._items, чтобы _relayout не трогал удаляемые
             try:
                 self.flow._items.remove(btn)
             except ValueError:
@@ -795,27 +970,45 @@ class ToolsPanel(QMainWindow):
             btn.deleteLater()
         self._buttons.clear()
 
-        for key, glyph, tip, shortcut in TOOLS:
-            if key not in self._active_tools:
+        # Собираем виджеты с разделителями групп
+        widgets: list[tuple[str, QWidget | None]] = []  # (id, widget or None for separator)
+        first_group = True
+        for group_id, group_label in TOOL_GROUPS:
+            group_tools = GROUP_MAP.get(group_id, [])
+            visible = [t for t in group_tools if t[0] in self._active_tools]
+            if not visible:
                 continue
-            if key == "select":
-                cur = self._current_select_form
-                cur_glyph = next((f[1] for f in SELECT_FORMS if f[0] == cur), glyph)
-                btn = ToolButton(cur_glyph, tip, shortcut, self.flow)
-            elif key == "shape":
-                cur = self._current_shape_form
-                cur_glyph = next((f[1] for f in SHAPE_FORMS if f[0] == cur), glyph)
-                btn = ToolButton(cur_glyph, tip, shortcut, self.flow)
-            else:
-                btn = ToolButton(glyph, tip, shortcut, self.flow)
-            btn.clicked.connect(lambda _=False, k=key: self._select_tool(k))
-            self._group.addButton(btn)
-            self._buttons[key] = btn
-            self.flow.addWidget(btn)
-            if key == "select":
-                self._attach_select_menu(btn)
-            if key == "shape":
-                self._attach_shape_menu(btn)
+
+            # Разделитель перед группой (кроме первой)
+            if not first_group:
+                sep = _GroupSeparator(group_label, self.flow)
+                widgets.append((None, sep))
+            first_group = False
+
+            for key, glyph, tip, shortcut, _gid in visible:
+                if key == "select":
+                    cur = self._current_select_form
+                    cur_glyph = next((f[1] for f in SELECT_FORMS if f[0] == cur), glyph)
+                    btn = ToolButton(cur_glyph, tip, shortcut, self.flow)
+                elif key == "shape":
+                    cur = self._current_shape_form
+                    cur_glyph = next((f[1] for f in SHAPE_FORMS if f[0] == cur), glyph)
+                    btn = ToolButton(cur_glyph, tip, shortcut, self.flow)
+                else:
+                    btn = ToolButton(glyph, tip, shortcut, self.flow)
+                btn.clicked.connect(lambda _=False, k=key: self._select_tool(k))
+                self._group.addButton(btn)
+                self._buttons[key] = btn
+                widgets.append((key, btn))
+
+        # Все виджеты кладём в flow (именно в таком порядке)
+        for key_or_none, w in widgets:
+            self.flow.addWidget(w)
+            if isinstance(w, ToolButton):
+                if w._glyph == "⬛":  # select
+                    self._attach_select_menu(w)
+                elif w._glyph == "▣":  # shape
+                    self._attach_shape_menu(w)
 
         # Синхронизируем активный инструмент
         if self._canvas is not None:
@@ -837,7 +1030,7 @@ class ToolsPanel(QMainWindow):
         self.tools.blockSignals(True)
         self.tools.clear()
         # Добавляем только активные инструменты
-        items = [tool_id for tool_id, _, _, _ in TOOLS if tool_id in self._active_tools]
+        items = [tool_id for tool_id, _, _, _, _ in TOOLS if tool_id in self._active_tools]
         if "select" in self._active_tools:
             items = items + [f[0] for f in SELECT_FORMS]
         if "shape" in self._active_tools:

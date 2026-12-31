@@ -583,7 +583,7 @@ class MainWindow(QMainWindow):
             act.toggled.connect(lambda checked, fid=form_id: checked and self._iw_set_tool(fid))
             shape_sub.addAction(act)
             self._tool_actions[form_id] = act
-        for key, _, title, shortcut in TOOLS:
+        for key, _, title, shortcut, _group_id in TOOLS:
             if key == "select" or key in SELECT_FORM_IDS:
                 continue
             if key == "shape" or key in SHAPE_FORM_IDS:
@@ -721,7 +721,7 @@ class MainWindow(QMainWindow):
         solo = [t for t in TOOLS if t[0] not in grouped_ids]
         if solo:
             active_submenu.addSeparator()
-            for tool_id, glyph, title, _ in solo:
+            for tool_id, glyph, title, _, _ in solo:
                 act = QAction(f"{glyph} {title}", self, checkable=True)
                 act.setChecked(True)
                 act.toggled.connect(_make_toggle(tool_id, act))
