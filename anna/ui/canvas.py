@@ -2079,7 +2079,65 @@ class Canvas(QWidget):
         if orig_rect is None or orig_rect.isEmpty():
             return
 
-        # Собираем QTransform
+        w = self.document.width
+        h = self.document.height
+        src_img = layer.image.convert("RGBA")
+
+        # --- DISTORT с сеткой: warp через MESH ---
+        if ttype == TransformType.DISTORT and \
+                self._transform_grid is not None and self._transform_orig_grid is not None:
+            mesh = []
+            int_orig = lambda p: (int(p.x()), int(p.y()))
+            int_dst = lambda p: (int(p.x()), int(p.y()))
+            for row in range(3):
+                for col in range(3):
+                    tl_i = row * 4 + col
+                    tr_i = row * 4 + col + 1
+                    bl_i = (row + 1) * 4 + col
+                    br_i = (row + 1) * 4 + col + 1
+                    d = self._transform_grid
+                    s = self._transform_orig_grid
+                    # Треугольник 1: tl, tr, br
+                    dbox1 = QRectF(
+                        min(d[tl_i].x(), d[tr_i].x(), d[br_i].x()),
+                        min(d[tl_i].y(), d[tr_i].y(), d[br_i].y()),
+                        max(d[tl_i].x(), d[tr_i].x(), d[br_i].x()) - min(d[tl_i].x(), d[tr_i].x(), d[br_i].x()),
+                        max(d[tl_i].y(), d[tr_i].y(), d[br_i].y()) - min(d[tl_i].y(), d[tr_i].y(), d[br_i].y()),
+                    )
+                    db1 = (int(dbox1.x()), int(dbox1.y()),
+                           int(dbox1.x() + dbox1.width()), int(dbox1.y() + dbox1.height()))
+                    sq1 = (int(s[tl_i].x()), int(s[tl_i].y()),
+                           int(s[tr_i].x()), int(s[tr_i].y()),
+                           int(s[br_i].x()), int(s[br_i].y()),
+                           int(s[tl_i].x()), int(s[tl_i].y()))  # 4-я = 1-я для треугольника
+                    mesh.append((db1, sq1))
+                    # Треугольник 2: tl, br, bl
+                    dbox2 = QRectF(
+                        min(d[tl_i].x(), d[br_i].x(), d[bl_i].x()),
+                        min(d[tl_i].y(), d[br_i].y(), d[bl_i].y()),
+                        max(d[tl_i].x(), d[br_i].x(), d[bl_i].x()) - min(d[tl_i].x(), d[br_i].x(), d[bl_i].x()),
+                        max(d[tl_i].y(), d[br_i].y(), d[bl_i].y()) - min(d[tl_i].y(), d[br_i].y(), d[bl_i].y()),
+                    )
+                    db2 = (int(dbox2.x()), int(dbox2.y()),
+                           int(dbox2.x() + dbox2.width()), int(dbox2.y() + dbox2.height()))
+                    sq2 = (int(s[tl_i].x()), int(s[tl_i].y()),
+                           int(s[br_i].x()), int(s[br_i].y()),
+                           int(s[bl_i].x()), int(s[bl_i].y()),
+                           int(s[tl_i].x()), int(s[tl_i].y()))
+                    mesh.append((db2, sq2))
+            if mesh:
+                dst = src_img.transform(
+                    (w, h),
+                    PILImage.Transform.MESH,
+                    mesh,
+                    PILImage.Resampling.BILINEAR,
+                    fill=0,
+                )
+                layer.image = dst
+                self.refresh()
+                return
+
+        # --- Для остальных типов: аффинное через QTransform ---
         t = QTransform()
         valid = False
 
@@ -2099,7 +2157,6 @@ class Canvas(QWidget):
             t.translate(-cx, -cy)
             valid = True
         else:
-            # SCALE / ROTATE — через scale и rotate из _transform_rect и _transform_rotation
             r = self._transform_rect
             if r is None or r.isEmpty():
                 return
@@ -2120,13 +2177,6 @@ class Canvas(QWidget):
         if not valid:
             return
 
-        # Преобразуем QTransform в список коэффициентов для PIL.Image.transform
-        # QTransform — аффинная матрица 3×3: [m11 m12 m13] [m21 m22 m23] [0 0 1]
-        # PIL.transform(method, data): для AFFINE data = (a, b, c, d, e, f)
-        # где a=m11, b=m12, c=m13, d=m21, e=m22, f=m23
-        # Но QTransform задаёт отображение из src→dst.
-        # PIL.transform ожидает обратное отображение: для каждого dst-пикселя где брать src.
-        # Берём инверс.
         inv, ok = t.inverted()
         if not ok:
             return
@@ -2138,24 +2188,6 @@ class Canvas(QWidget):
         m22 = inv.m22()
         m23 = inv.m23()
 
-        # bbox трансформированной области
-        poly = QPolygonF(QRectF(orig_rect))
-        mapped = t.map(poly)
-        bbox = mapped.boundingRect().toRect()
-        if bbox.isEmpty():
-            return
-
-        # Расширяем на 1px чтобы избежать артефактов на границе
-        bbox = bbox.adjusted(-1, -1, 1, 1)
-
-        # Координаты относительно слоя layer.x, layer.y
-        # PIL.Image.transform ожидает данные в координатах всего изображения
-        w = self.document.width
-        h = self.document.height
-
-        src_img = layer.image.convert("RGBA")
-        # Применяем аффинное преобразование
-        # Используем AFFINE с билинейной интерполяцией
         dst = src_img.transform(
             (w, h),
             PILImage.Transform.AFFINE,
