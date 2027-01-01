@@ -1954,38 +1954,139 @@ class Canvas(QWidget):
             self.update()
 
     def _flip_selection_h(self) -> None:
-        """Отразить выделение по горизонтали."""
-        if self.selection_path is not None and not self.selection_path.isEmpty():
-            r = self.selection_path.boundingRect()
-            cx = r.x() + r.width() / 2.0
-            t = QTransform()
-            t.translate(cx, 0)
-            t.scale(-1, 1)
-            t.translate(-cx, 0)
-            self.selection_path = t.map(self.selection_path)
-            self.selection = QRect(self.selection_path.boundingRect().toRect())
-            self.update()
-        elif self.selection is not None and not self.selection.isNull():
-            r = self.selection
-            self.selection = QRect(r.right(), r.top(), -r.width(), r.height()).normalized()
-            self.update()
+        """Отразить выделение по горизонтали (пиксели + рамка)."""
+        import numpy as np
+        if not self.document:
+            return
+        layer_idx = self.document.active
+        if layer_idx is None or not (0 <= layer_idx < len(self.document.layers)):
+            return
+        layer = self.document.layers[layer_idx]
+        if layer.is_vector or layer.image is None:
+            return
+
+        rect = self._get_selection_rect()
+        if rect is None or rect.isNull():
+            return
+        cx = rect.x() + rect.width() / 2.0
+        w, h = self.document.width, self.document.height
+
+        # Маска выделения
+        orig_path = self._current_selection_path()
+        if orig_path is None:
+            return
+        qi = QImage(w, h, QImage.Format_Grayscale8)
+        qi.fill(0)
+        p = QPainter(qi)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 255, 255))
+        p.drawPath(orig_path)
+        p.end()
+        bpl = qi.bytesPerLine()
+        buf = qi.bits().tobytes()
+        if bpl == w:
+            mask_pil = PILImage.frombytes("L", (w, h), buf)
+        else:
+            mask_pil = PILImage.frombytes("L", (bpl, h), buf).crop((0, 0, w, h))
+        mask_np = np.asarray(mask_pil, dtype=np.float64) / 255.0
+
+        # Аффинная трансформация: отражение по X через центр
+        # OpenCV warpAffine: dst(x,y) = src(M[0]*x + M[1]*y + M[2], M[3]*x + M[4]*y + M[5])
+        # Отражение X: dst(x,y) = src(-x + 2*cx, y) → M = [[-1, 0, 2*cx], [0, 1, 0]]
+        import cv2
+        src_np_u8 = np.asarray(layer.image.convert("RGBA"), dtype=np.uint8)
+        M = np.array([[-1.0, 0.0, 2.0*cx], [0.0, 1.0, 0.0]], dtype=np.float64)
+        warped = cv2.warpAffine(src_np_u8, M, (w, h),
+                                flags=cv2.INTER_LINEAR,
+                                borderMode=cv2.BORDER_CONSTANT,
+                                borderValue=(0, 0, 0, 0))
+
+        mask_img = PILImage.fromarray((mask_np * 255).astype(np.uint8), "L")
+        mask_np_u8 = np.asarray(mask_img, dtype=np.uint8)
+        warped_mask = cv2.warpAffine(mask_np_u8, M, (w, h),
+                                     flags=cv2.INTER_LINEAR,
+                                     borderMode=cv2.BORDER_CONSTANT,
+                                     borderValue=0)
+        warped_mask_np = warped_mask.astype(np.float64) / 255.0
+
+        # Композит: очищаем исходное выделение, вставляем отражённое
+        src_f = src_np_u8.astype(np.float64)
+        src_mask_3 = np.stack([mask_np, mask_np, mask_np, mask_np], axis=2)
+        clear_src = src_f * (1.0 - src_mask_3)
+        mask_3 = np.stack([warped_mask_np, warped_mask_np, warped_mask_np, warped_mask_np], axis=2)
+        result = clear_src * (1.0 - mask_3) + warped.astype(np.float64) * mask_3
+
+        self._begin_history("Отразить по горизонтали")
+        layer.image = PILImage.fromarray(np.clip(result, 0, 255).astype(np.uint8), "RGBA")
+        self._commit_history()
+        self.clear_selection()
+        self.refresh()
 
     def _flip_selection_v(self) -> None:
-        """Отразить выделение по вертикали."""
-        if self.selection_path is not None and not self.selection_path.isEmpty():
-            r = self.selection_path.boundingRect()
-            cy = r.y() + r.height() / 2.0
-            t = QTransform()
-            t.translate(0, cy)
-            t.scale(1, -1)
-            t.translate(0, -cy)
-            self.selection_path = t.map(self.selection_path)
-            self.selection = QRect(self.selection_path.boundingRect().toRect())
-            self.update()
-        elif self.selection is not None and not self.selection.isNull():
-            r = self.selection
-            self.selection = QRect(r.left(), r.bottom(), r.width(), -r.height()).normalized()
-            self.update()
+        """Отразить выделение по вертикали (пиксели + рамка)."""
+        import numpy as np
+        if not self.document:
+            return
+        layer_idx = self.document.active
+        if layer_idx is None or not (0 <= layer_idx < len(self.document.layers)):
+            return
+        layer = self.document.layers[layer_idx]
+        if layer.is_vector or layer.image is None:
+            return
+
+        rect = self._get_selection_rect()
+        if rect is None or rect.isNull():
+            return
+        cy = rect.y() + rect.height() / 2.0
+        w, h = self.document.width, self.document.height
+
+        orig_path = self._current_selection_path()
+        if orig_path is None:
+            return
+        qi = QImage(w, h, QImage.Format_Grayscale8)
+        qi.fill(0)
+        p = QPainter(qi)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 255, 255))
+        p.drawPath(orig_path)
+        p.end()
+        bpl = qi.bytesPerLine()
+        buf = qi.bits().tobytes()
+        if bpl == w:
+            mask_pil = PILImage.frombytes("L", (w, h), buf)
+        else:
+            mask_pil = PILImage.frombytes("L", (bpl, h), buf).crop((0, 0, w, h))
+        mask_np = np.asarray(mask_pil, dtype=np.float64) / 255.0
+
+        # y_src = -y_dst + 2*cy → a=1, b=0, c=0, d=0, e=-1, f=2*cy
+        # OpenCV warpAffine: dst(x,y) = src(-x + 2*cx, y) → M = [[1, 0, 0], [0, -1, 2*cy]]
+        import cv2
+        src_np_u8 = np.asarray(layer.image.convert("RGBA"), dtype=np.uint8)
+        M = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 2.0*cy]], dtype=np.float64)
+        warped = cv2.warpAffine(src_np_u8, M, (w, h),
+                                flags=cv2.INTER_LINEAR,
+                                borderMode=cv2.BORDER_CONSTANT,
+                                borderValue=(0, 0, 0, 0))
+
+        mask_img = PILImage.fromarray((mask_np * 255).astype(np.uint8), "L")
+        mask_np_u8 = np.asarray(mask_img, dtype=np.uint8)
+        warped_mask = cv2.warpAffine(mask_np_u8, M, (w, h),
+                                     flags=cv2.INTER_LINEAR,
+                                     borderMode=cv2.BORDER_CONSTANT,
+                                     borderValue=0)
+        warped_mask_np = warped_mask.astype(np.float64) / 255.0
+
+        src_f = src_np_u8.astype(np.float64)
+        src_mask_3 = np.stack([mask_np, mask_np, mask_np, mask_np], axis=2)
+        clear_src = src_f * (1.0 - src_mask_3)
+        mask_3 = np.stack([warped_mask_np, warped_mask_np, warped_mask_np, warped_mask_np], axis=2)
+        result = clear_src * (1.0 - mask_3) + warped.astype(np.float64) * mask_3
+
+        self._begin_history("Отразить по вертикали")
+        layer.image = PILImage.fromarray(np.clip(result, 0, 255).astype(np.uint8), "RGBA")
+        self._commit_history()
+        self.clear_selection()
+        self.refresh()
 
     # --- Свободная трансформация выделения (Ctrl+Shift+T) ---
 
@@ -2101,61 +2202,136 @@ class Canvas(QWidget):
         h = self.document.height
         src_img = layer.image.convert("RGBA")
 
-        # --- DISTORT с сеткой: warp через MESH ---
+        # --- DISTORT с сеткой: warp через OpenCV perspective per-cell ---
         if ttype == TransformType.DISTORT and \
                 self._transform_grid is not None and self._transform_orig_grid is not None:
-            mesh = []
-            int_orig = lambda p: (int(p.x()), int(p.y()))
-            int_dst = lambda p: (int(p.x()), int(p.y()))
+            import numpy as np
+            import cv2
+
+            src_np = np.asarray(src_img, dtype=np.uint8)
+
+            # Строим маску исходного выделения
+            orig_path = self._transform_orig_path
+            qi = QImage(w, h, QImage.Format_Grayscale8)
+            qi.fill(0)
+            p = QPainter(qi)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(255, 255, 255))
+            if orig_path is not None:
+                p.drawPath(orig_path)
+            p.end()
+            bpl = qi.bytesPerLine()
+            buf = qi.bits().tobytes()
+            if bpl == w:
+                sel_pil = PILImage.frombytes("L", (w, h), buf)
+            else:
+                sel_pil = PILImage.frombytes("L", (bpl, h), buf).crop((0, 0, w, h))
+            sel_np = np.asarray(sel_pil, dtype=np.float64)[:, :, np.newaxis] / 255.0
+
+            # 1. Начинаем с src — очищаем исходное выделение (старое содержимое перемещается)
+            result = src_np.astype(np.float64) * (1.0 - sel_np)
+
+            # 2. Накладываем каждую warped-ячейку поверх
             for row in range(3):
                 for col in range(3):
                     tl_i = row * 4 + col
                     tr_i = row * 4 + col + 1
                     bl_i = (row + 1) * 4 + col
                     br_i = (row + 1) * 4 + col + 1
-                    d = self._transform_grid
                     s = self._transform_orig_grid
-                    # Треугольник 1: tl, tr, br
-                    dbox1 = QRectF(
-                        min(d[tl_i].x(), d[tr_i].x(), d[br_i].x()),
-                        min(d[tl_i].y(), d[tr_i].y(), d[br_i].y()),
-                        max(d[tl_i].x(), d[tr_i].x(), d[br_i].x()) - min(d[tl_i].x(), d[tr_i].x(), d[br_i].x()),
-                        max(d[tl_i].y(), d[tr_i].y(), d[br_i].y()) - min(d[tl_i].y(), d[tr_i].y(), d[br_i].y()),
-                    )
-                    db1 = (int(dbox1.x()), int(dbox1.y()),
-                           int(dbox1.x() + dbox1.width()), int(dbox1.y() + dbox1.height()))
-                    sq1 = (int(s[tl_i].x()), int(s[tl_i].y()),
-                           int(s[tr_i].x()), int(s[tr_i].y()),
-                           int(s[br_i].x()), int(s[br_i].y()),
-                           int(s[tl_i].x()), int(s[tl_i].y()))  # 4-я = 1-я для треугольника
-                    mesh.append((db1, sq1))
-                    # Треугольник 2: tl, br, bl
-                    dbox2 = QRectF(
-                        min(d[tl_i].x(), d[br_i].x(), d[bl_i].x()),
-                        min(d[tl_i].y(), d[br_i].y(), d[bl_i].y()),
-                        max(d[tl_i].x(), d[br_i].x(), d[bl_i].x()) - min(d[tl_i].x(), d[br_i].x(), d[bl_i].x()),
-                        max(d[tl_i].y(), d[br_i].y(), d[bl_i].y()) - min(d[tl_i].y(), d[br_i].y(), d[bl_i].y()),
-                    )
-                    db2 = (int(dbox2.x()), int(dbox2.y()),
-                           int(dbox2.x() + dbox2.width()), int(dbox2.y() + dbox2.height()))
-                    sq2 = (int(s[tl_i].x()), int(s[tl_i].y()),
-                           int(s[br_i].x()), int(s[br_i].y()),
-                           int(s[bl_i].x()), int(s[bl_i].y()),
-                           int(s[tl_i].x()), int(s[tl_i].y()))
-                    mesh.append((db2, sq2))
-            if mesh:
-                dst = src_img.transform(
-                    (w, h),
-                    PILImage.Transform.MESH,
-                    mesh,
-                    PILImage.Resampling.BILINEAR,
-                    fill=0,
-                )
-                layer.image = dst
-                self.refresh()
-                return
+                    d = self._transform_grid
 
-        # --- Для остальных типов: аффинное через QTransform ---
+                    src_pts = np.array([
+                        [s[tl_i].x(), s[tl_i].y()],
+                        [s[tr_i].x(), s[tr_i].y()],
+                        [s[br_i].x(), s[br_i].y()],
+                        [s[bl_i].x(), s[bl_i].y()],
+                    ], dtype=np.float32)
+
+                    dst_pts = np.array([
+                        [d[tl_i].x(), d[tl_i].y()],
+                        [d[tr_i].x(), d[tr_i].y()],
+                        [d[br_i].x(), d[br_i].y()],
+                        [d[bl_i].x(), d[bl_i].y()],
+                    ], dtype=np.float32)
+
+                    M = cv2.getPerspectiveTransform(src_pts, dst_pts)
+                    warped = cv2.warpPerspective(
+                        src_np, M, (w, h),
+                        flags=cv2.INTER_LINEAR,
+                        borderMode=cv2.BORDER_CONSTANT,
+                        borderValue=(0, 0, 0, 0),
+                    )
+
+                    # Маска многоугольника dst_pts — белый внутри, чёрный снаружи
+                    mask = np.zeros((h, w), dtype=np.uint8)
+                    poly = np.round(dst_pts).astype(np.int32)
+                    cv2.fillPoly(mask, [poly], 255)
+
+                    # Композит: вставляем warped ячейку в результат (только в dst-область)
+                    mask_f = mask.astype(np.float64) / 255.0
+                    mask_3 = np.stack([mask_f, mask_f, mask_f, mask_f], axis=2)
+                    result = result * (1.0 - mask_3) + warped.astype(np.float64) * mask_3
+
+            clipped = np.clip(result, 0, 255).astype(np.uint8)
+            layer.image = PILImage.fromarray(clipped, "RGBA")
+            self.refresh()
+            return
+
+        # --- PERSPECTIVE: warp через OpenCV perspective (один quad) ---
+        if ttype == TransformType.PERSPECTIVE and \
+                self._transform_quad is not None and self._transform_orig_quad is not None:
+            import numpy as np
+            import cv2
+
+            src_np = np.asarray(src_img, dtype=np.uint8)
+
+            # Строим маску исходного выделения
+            orig_path = self._transform_orig_path
+            qi = QImage(w, h, QImage.Format_Grayscale8)
+            qi.fill(0)
+            qp = QPainter(qi)
+            qp.setPen(Qt.NoPen)
+            qp.setBrush(QColor(255, 255, 255))
+            if orig_path is not None:
+                qp.drawPath(orig_path)
+            qp.end()
+            bpl = qi.bytesPerLine()
+            buf = qi.bits().tobytes()
+            if bpl == w:
+                sel_pil = PILImage.frombytes("L", (w, h), buf)
+            else:
+                sel_pil = PILImage.frombytes("L", (bpl, h), buf).crop((0, 0, w, h))
+            sel_np = np.asarray(sel_pil, dtype=np.float64)[:, :, np.newaxis] / 255.0
+
+            # 1. Очищаем исходное выделение
+            result = src_np.astype(np.float64) * (1.0 - sel_np)
+
+            # 2. perspective-деформация через OpenCV
+            src_pts = np.array([[p.x(), p.y()] for p in self._transform_orig_quad], dtype=np.float32)
+            dst_pts = np.array([[p.x(), p.y()] for p in self._transform_quad], dtype=np.float32)
+            M = cv2.getPerspectiveTransform(src_pts, dst_pts)
+            warped = cv2.warpPerspective(
+                src_np, M, (w, h),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=(0, 0, 0, 0),
+            )
+
+            # 3. Маска многоугольника dst_quad
+            mask = np.zeros((h, w), dtype=np.uint8)
+            poly = np.round(dst_pts).astype(np.int32)
+            cv2.fillPoly(mask, [poly], 255)
+            mask_f = mask.astype(np.float64) / 255.0
+            mask_3 = np.stack([mask_f, mask_f, mask_f, mask_f], axis=2)
+            result = result * (1.0 - mask_3) + warped.astype(np.float64) * mask_3
+
+            clipped = np.clip(result, 0, 255).astype(np.uint8)
+            layer.image = PILImage.fromarray(clipped, "RGBA")
+            self.refresh()
+            return
+
+        # --- Для остальных типов: аффинное через QTransform, только внутри выделения ---
         t = QTransform()
         valid = False
 
@@ -2183,8 +2359,10 @@ class Canvas(QWidget):
                 return
             sx = r.width() / orig.width()
             sy = r.height() / orig.height()
-            t.translate(r.x() - orig.x(), r.y() - orig.y())
+            # Прямое преобразование: p' = r + scale(p - orig) — как в overlay
+            t.translate(r.x(), r.y())
             t.scale(sx, sy)
+            t.translate(-orig.x(), -orig.y())
             if abs(self._transform_rotation) > 0.001:
                 cx = r.x() + r.width() / 2.0
                 cy = r.y() + r.height() / 2.0
@@ -2195,25 +2373,84 @@ class Canvas(QWidget):
         if not valid:
             return
 
+        # Маска выделения — строим из _transform_orig_path (оригинал до трансформации)
+        import numpy as np
+        orig_path = self._transform_orig_path
+        if orig_path is None or orig_path.isEmpty():
+            return
+        w_mask, h_mask = w, h
+        qi = QImage(int(w_mask), int(h_mask), QImage.Format_Grayscale8)
+        qi.fill(0)
+        p = QPainter(qi)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 255, 255))
+        p.drawPath(orig_path)
+        p.end()
+        bpl = qi.bytesPerLine()
+        buf = qi.bits().tobytes()
+        if bpl == w_mask:
+            mask_pil = PILImage.frombytes("L", (w_mask, h_mask), buf)
+        else:
+            mask_pil = PILImage.frombytes("L", (bpl, h_mask), buf).crop((0, 0, w_mask, h_mask))
+        mask_np = np.asarray(mask_pil, dtype=np.float64) / 255.0
+
+        # Маска источника (исходное выделение) — для очистки старого содержимого
+        src_mask_np = mask_np.copy()  # 0..1, float
+
         inv, ok = t.inverted()
         if not ok:
             return
 
+        # QTransform: (x', y') = (x*m11 + y*m21 + m31,  x*m12 + y*m22 + m32)
+        # PIL AFFINE: (x_out, y_out) = (a*x_in + b*y_in + c,  d*x_in + e*y_in + f)
+        # Маппинг: a=inv.m11(), b=inv.m21(), c=inv.m31(), d=inv.m12(), e=inv.m22(), f=inv.m32()
         m11 = inv.m11()
-        m12 = inv.m12()
-        m13 = inv.m13()
-        m21 = inv.m21()
+        m12 = inv.m21()
+        m13 = inv.m31()
+        m21 = inv.m12()
         m22 = inv.m22()
-        m23 = inv.m23()
+        m23 = inv.m32()
 
-        dst = src_img.transform(
+        # Варпим всё изображение через аффинное
+        warped = src_img.transform(
             (w, h),
             PILImage.Transform.AFFINE,
             (m11, m12, m13, m21, m22, m23),
             PILImage.Resampling.BILINEAR,
             fill=0,
         )
-        layer.image = dst
+
+        # Варпим маску тем же преобразованием — узнаём, какие пиксели выхода
+        # попадают в выделенную область источника
+        mask_img = PILImage.fromarray((mask_np * 255).astype(np.uint8), "L")
+        warped_mask_np = np.asarray(
+            mask_img.transform(
+                (w, h),
+                PILImage.Transform.AFFINE,
+                (m11, m12, m13, m21, m22, m23),
+                PILImage.Resampling.BILINEAR,
+                fill=0,
+            ),
+            dtype=np.float64,
+        ) / 255.0
+
+        # Композит: 1. очищаем исходное выделение (старое содержимое уезжает),
+        # 2. накладываем warped-контент туда, куда оно попало по inverse-маппингу
+        src_np = np.asarray(src_img, dtype=np.float64)
+        warped_np = np.asarray(warped, dtype=np.float64)
+
+        # 1. Очищаем исходное выделение: обнуляем пиксели, где была source-маска
+        src_mask_3 = np.stack([mask_np, mask_np, mask_np, mask_np], axis=2)
+        clear_src = src_np * (1.0 - src_mask_3)
+
+        # 2. warped_mask показывает, куда попал контент из выделения
+        mask_3 = np.stack([warped_mask_np, warped_mask_np, warped_mask_np, warped_mask_np], axis=2)
+
+        # 3. Результат: очищенный исходник + warped-контент
+        result = clear_src * (1.0 - mask_3) + warped_np * mask_3
+        result = np.clip(result, 0, 255).astype(np.uint8)
+
+        layer.image = PILImage.fromarray(result, "RGBA")
         self.refresh()
 
     def _exit_transform_mode(self, apply: bool = True) -> None:
@@ -2222,6 +2459,8 @@ class Canvas(QWidget):
             return
         if apply and getattr(self, "_transform_target", "selection") == "vector":
             self._begin_history("Трансформация вектора")
+        elif apply and self._transform_target == "selection":
+            self._begin_history(f"Трансформация ({TRANSFORM_NAMES.get(self._transform_type, self._transform_type)})")
         if apply and self._transform_rect is not None:
             r = self._transform_rect
             ttype = self._transform_type
@@ -2353,8 +2592,13 @@ class Canvas(QWidget):
                 self._selected_vector_layer_idx = -1
                 self._selected_vector_obj_id = ""
             # Применить трансформацию к пикселям растрового слоя
-            if apply:
+            elif apply and self._transform_target == "selection":
                 self._apply_transform_to_image()
+                self._commit_history()
+                # Сброс выделения — трансформация применена
+                self.selection = None
+                self.selection_path = None
+                self._selection_mask = None
         elif not apply:
             # Отмена: восстанавливаем исходное выделение
             if self._transform_orig_path is not None:
