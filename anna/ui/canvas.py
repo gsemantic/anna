@@ -1712,6 +1712,24 @@ class Canvas(QWidget):
         self._commit_history()
         return True
 
+    def crop_to_rect(self, rect: QRect) -> bool:
+        """Обрезка документа по заданному прямоугольнику (для CropTool)."""
+        if not self.document or rect is None or rect.isNull():
+            return False
+        r = rect.normalized()
+        if r.width() < 1 or r.height() < 1:
+            return False
+        self._begin_history("Обрезка")
+        self.document.crop(r)
+        self.selection = None
+        self.selection_path = None
+        self._selection_mask = None
+        self._selecting = False
+        self._pan_offset = QPoint(0, 0)
+        self.refresh()
+        self._commit_history()
+        return True
+
     # --- Перемещение выделения стрелками ---
 
     def _hit_transform_handle(self, screen_pos: QPoint) -> int:

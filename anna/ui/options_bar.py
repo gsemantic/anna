@@ -253,6 +253,62 @@ class OptionsBar(QWidget):
             self._add(QLabel("Клик — узлы; Enter — завершить; Esc — отмена"))
         elif tool == "text":
             self._add(QLabel("Текст: клик — создать/редактировать; Ctrl+Shift+F — форматирование"))
+        elif tool == "crop":
+            self._add(self._label("Пропорции:"))
+            from .tools.crop import CROP_PRESETS, get_ratio
+            preset_combo = QComboBox()
+            for p in CROP_PRESETS:
+                preset_combo.addItem(p[1], p[0])
+            preset_combo.currentIndexChanged.connect(
+                lambda i: self._on_crop_preset(i, preset_combo)
+            )
+            self._add(preset_combo)
+
+            self._add(self._label("Ш:"))
+            cw = QDoubleSpinBox()
+            cw.setRange(0.01, 100.0)
+            cw.setDecimals(1)
+            cw.setSingleStep(0.1)
+            cw.setValue(1.0)
+            cw.setFixedWidth(60)
+            self._add(cw)
+            self._add(self._label("В:"))
+            ch = QDoubleSpinBox()
+            ch.setRange(0.01, 100.0)
+            ch.setDecimals(1)
+            ch.setSingleStep(0.1)
+            ch.setValue(1.0)
+            ch.setFixedWidth(60)
+            self._add(ch)
+
+            def _on_custom_change(*_):
+                canvas = self._canvas
+                if canvas is None:
+                    return
+                tool = canvas._active_tool
+                if tool is not None and hasattr(tool, "set_custom_ratio"):
+                    tool.set_custom_ratio(cw.value(), ch.value())
+            cw.valueChanged.connect(_on_custom_change)
+            ch.valueChanged.connect(_on_custom_change)
+
+            self._add(QLabel("  "))
+            apply_btn = QPushButton("Применить")
+            apply_btn.clicked.connect(self._on_crop_apply)
+            self._add(apply_btn)
+            reset_btn = QPushButton("Сброс")
+            reset_btn.clicked.connect(self._on_crop_reset)
+            self._add(reset_btn)
+
+            self._add(self._label("Затемн.:"))
+            alpha_slider = QSlider(Qt.Horizontal)
+            alpha_slider.setRange(0, 255)
+            alpha_slider.setValue(100)
+            alpha_slider.setFixedWidth(80)
+            alpha_slider.valueChanged.connect(self._on_crop_alpha)
+            self._add(alpha_slider)
+
+            self._add(QLabel("  Enter — обрезать, Esc — сброс"))
+
         elif tool in ("hand", "zoom"):
             self._add(QLabel("Пробел — временная рука; Ctrl+колесо — зум"))
         else:
@@ -335,3 +391,39 @@ class OptionsBar(QWidget):
             canvas.update()
         except Exception:
             pass
+
+    def _on_crop_preset(self, index: int, combo: QComboBox) -> None:
+        canvas = self._canvas
+        if canvas is None or index < 0:
+            return
+        tool = canvas._active_tool
+        if tool is not None and hasattr(tool, "set_preset"):
+            preset_id = combo.itemData(index)
+            if preset_id:
+                tool.set_preset(preset_id)
+        canvas.update()
+
+    def _on_crop_apply(self) -> None:
+        canvas = self._canvas
+        if canvas is None:
+            return
+        tool = canvas._active_tool
+        if tool is not None and hasattr(tool, "apply"):
+            tool.apply()
+
+    def _on_crop_reset(self) -> None:
+        canvas = self._canvas
+        if canvas is None:
+            return
+        tool = canvas._active_tool
+        if tool is not None and hasattr(tool, "reset"):
+            tool.reset()
+        canvas.update()
+
+    def _on_crop_alpha(self, value: int) -> None:
+        canvas = self._canvas
+        if canvas is None:
+            return
+        tool = canvas._active_tool
+        if tool is not None and hasattr(tool, "set_overlay_alpha"):
+            tool.set_overlay_alpha(value)

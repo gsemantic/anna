@@ -115,6 +115,29 @@ class ImageDocument:
             layer.x += dx
             layer.y += dy
     
+    def scale(self, new_width: int, new_height: int, resample=Image.Resampling.BICUBIC) -> None:
+        """Масштабировать всё изображение до нового размера.
+
+        Растягивает/сжимает каждый растровый слой (и его маску)
+        до нового размера. Векторные слои не трогает.
+        Меняет doc.width/height.
+        """
+        if new_width < 1 or new_height < 1:
+            return
+        if new_width == self.width and new_height == self.height:
+            return
+        for layer in self.layers:
+            if layer.kind == "raster" and layer.image is not None:
+                layer.image = layer.image.resize((new_width, new_height), resample)
+                if layer.mask is not None:
+                    layer.mask = layer.mask.resize((new_width, new_height), resample)
+            elif layer.kind == "vector":
+                # Векторные слои не масштабируем билинейно —
+                # они рендерятся под размер документа.
+                pass
+        self.width = new_width
+        self.height = new_height
+
     def add_vector_layer(self, name: str = "Векторный слой") -> Layer:
         layer = Layer(name, None, "vector")
         self.add_layer(layer)
@@ -313,6 +336,34 @@ class ImageDocument:
         doc = cls(width=rgba.width, height=rgba.height, path=path)
         doc.add_layer(Layer("Фон", rgba))
         return doc
+
+    def scale(self, new_width: int, new_height: int, resample: "Image.Resampling" = Image.BICUBIC) -> None:
+        """Масштабировать документ и все растровые слои.
+
+        Размер холста становится (new_width, new_height); каждый растровый
+        слой (и его маска) ресайзятся с указанным методом интерполяции.
+        Векторные слои не трогаются — их объекты пересчитываются при
+        отрисовке под новый размер холста.
+        """
+        if new_width < 1 or new_height < 1:
+            return
+        old_w, old_h = self.width, self.height
+        if new_width == old_w and new_height == old_h:
+            return
+        for layer in self.layers:
+            if layer.kind == "vector":
+                continue
+            if layer.image is not None:
+                layer.image = layer.image.resize(
+                    (new_width, new_height), resample=resample
+                )
+            mask = getattr(layer, "mask", None)
+            if mask is not None:
+                layer.mask = mask.resize(
+                    (new_width, new_height), resample=resample
+                )
+        self.width = new_width
+        self.height = new_height
 
     def crop(self, rect) -> None:
         """Обрезать все слои по прямоугольнику (x, y, w, h)."""

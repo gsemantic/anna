@@ -445,6 +445,7 @@ class MainWindow(QMainWindow):
 
         # --- Изображение ---
         image_menu = mb.addMenu("&Изображение")
+        image_menu.addAction("Размер изображения...", self._image_size, "Ctrl+Alt+I")
         image_menu.addAction("Размер холста...", self._canvas_size, "Ctrl+Alt+C")
 
         # --- Текст ---
@@ -918,6 +919,19 @@ class MainWindow(QMainWindow):
         from .filter_gallery import FilterGalleryDialog
         dlg = FilterGalleryDialog(self, canvas)
         if dlg.exec():
+            canvas.refresh()
+
+    def _image_size(self) -> None:
+        """Открыть диалог «Размер изображения» для активного документа."""
+        canvas = self._active_canvas()
+        if canvas is None or canvas.document is None:
+            return
+        from .image_size_dialog import ImageSizeDialog
+        dlg = ImageSizeDialog(canvas.document, self)
+        if dlg.exec():
+            canvas._begin_history("Размер изображения")
+            dlg.apply_to(canvas.document)
+            canvas._commit_history()
             canvas.refresh()
 
     def _canvas_size(self) -> None:
