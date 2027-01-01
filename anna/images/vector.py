@@ -207,9 +207,11 @@ class VectorObject:
                 from anna.images.vector import text_to_path as _ttp
                 r = _ttp(self).boundingRect()
                 if r.isEmpty():
-                    r = QRectF(0, 0, max(1.0, self.font_size * 0.6 * max(1, len(self.text))), self.font_size * 1.2)
+                    text_len = max(1, len(self.text))
+                    r = QRectF(0, 0, max(1.0, self.font_size * 0.6 * text_len), self.font_size * 1.2)
             except Exception:
-                r = QRectF(0, 0, max(1.0, self.font_size * 0.6 * max(1, len(self.text))), self.font_size * 1.2)
+                text_len = max(1, len(self.text))
+                r = QRectF(0, 0, max(1.0, self.font_size * 0.6 * text_len), self.font_size * 1.2)
         else:
             r = QRectF()
         # применяем transform

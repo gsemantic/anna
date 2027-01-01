@@ -9,6 +9,7 @@ from PIL import Image
 
 from .history import HistoryStack
 from .vector import VectorObject
+from ..utils.logger import ui_event
 
 
 @dataclass
@@ -87,7 +88,33 @@ class ImageDocument:
     def add_layer(self, layer: Layer) -> None:
         self.layers.append(layer)
         self.active = len(self.layers) - 1
+        ui_event("doc.add_layer", kind=layer.kind, layer_name=layer.name, total=len(self.layers))
 
+    def resize_canvas(self, new_width: int, new_height: int, anchor_x: float = 0.5, anchor_y: float = 0.5) -> None:
+        """Изменить размер холста (не масштабирует слои, только добавляет/убирает поля).
+
+        anchor_x, anchor_y — точка привязки старого холста внутри нового,
+        в долях (0=лево/верх, 0.5=центр, 1=право/низ).  Новые области
+        заполняются прозрачностью.
+
+        Для обрезки (когда новый размер меньше старого) содержимое за
+        пределами нового холста просто отбрасывается.
+        """
+        if new_width < 1 or new_height < 1:
+            return
+        old_w, old_h = self.width, self.height
+        if new_width == old_w and new_height == old_h:
+            return
+        # Смещение старого холста внутри нового
+        dx = int((new_width - old_w) * anchor_x)
+        dy = int((new_height - old_h) * anchor_y)
+        self.width = new_width
+        self.height = new_height
+        # Сдвигаем все слои
+        for layer in self.layers:
+            layer.x += dx
+            layer.y += dy
+    
     def add_vector_layer(self, name: str = "Векторный слой") -> Layer:
         layer = Layer(name, None, "vector")
         self.add_layer(layer)

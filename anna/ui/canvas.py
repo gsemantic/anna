@@ -388,6 +388,8 @@ class Canvas(QWidget):
         self._tools["direct_select"] = DirectSelectTool(self)
         self._tools["path_select"] = DirectSelectTool(self)
         self._tools["zoom"] = ZoomTool(self)
+        from .tools.move import MoveTool
+        self._tools["move"] = MoveTool(self)
         self._active_tool = self._tools["hand"]
 
     def set_grid_color(self, color: QColor) -> None:
@@ -519,10 +521,15 @@ class Canvas(QWidget):
             painter.translate(-cx, -cy)
         ox = self._pan_offset.x()
         oy = self._pan_offset.y()
-        # Если тащим слой — рисуем базу (все слои без перемещаемого) + слой поверх
+        # Белый фон холста (область документа) — чтобы при перемещении слоя
+        # не было видно серого фона рабочей области.
+        if self.document:
+            dw = int(self.document.width * self._zoom)
+            dh = int(self.document.height * self._zoom)
+            painter.fillRect(ox, oy, dw, dh, QColor(255, 255, 255))
+        # Если тащим слой (Ctrl+drag) — старый путь через canvas._moving_layer
         if self._moving_layer and self._base_pixmap and self._single_pixmap:
             painter.drawPixmap(ox, oy, self._base_pixmap)
-            # Активный слой поверх со смещением
             z = self._zoom
             layer = self.document.layers[self._drag_layer_idx]
             sx = int((layer.x + self._drag_ox) * z)
@@ -561,6 +568,18 @@ class Canvas(QWidget):
                 painter.drawEllipse(cp.x()-r, cp.y()-r, r*2, r*2)
             except Exception:
                 pass
+        # Границы холста (Photoshop-style): тонкая рамка вокруг документа.
+        # Рисуется после всей отрисовки (включая инструменты), чтобы быть поверх.
+        if self.document:
+            z = self._zoom
+            ox = self._pan_offset.x()
+            oy = self._pan_offset.y()
+            dw = int(self.document.width * z)
+            dh = int(self.document.height * z)
+            pen = QPen(QColor(100, 100, 100, 180), 1)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(ox, oy, dw, dh)
         painter.end()
 
     def _begin_history(self, label: str, merge_key: str | None = None) -> None:
@@ -3324,6 +3343,7 @@ class Canvas(QWidget):
 
     def commit_text_edit(self) -> None:
         """Сохранить текст из overlay-редактора в объект и историю."""
+        ui_event("canvas.commit_text_edit")
         edit = self._text_edit_widget
         if edit is None:
             return
@@ -3493,7 +3513,7 @@ class Canvas(QWidget):
                 self.commit_text_edit()
                 return False
             if event.type() == QEvent.KeyPress and event.key() == Qt.Key_Escape:
-                self.cancel_text_edit()
+                self.commit_text_edit()
                 return True
         return super().eventFilter(obj, event)
 
@@ -3628,6 +3648,7 @@ class Canvas(QWidget):
                     return
             # Escape — отменить трансформацию
             if event.key() == Qt.Key_Escape:
+                ui_event("canvas.key_escape")
                 if self._transform_mode:
                     self._exit_transform_mode(apply=False)
                     self._skip_next_tool_action = True

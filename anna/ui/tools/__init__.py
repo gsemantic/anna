@@ -23,6 +23,7 @@ from .select import (
     SelectRectTool,
 )
 
+from .move import MoveTool
 from .vector_node_edit import VectorNodeEditTool
 from .vector_select import VectorSelectTool
 from .zoom import ZoomTool
@@ -51,6 +52,7 @@ __all__ = [
     "ShapeTool",
     "SharpenTool",
     "SpongeTool",
+    "MoveTool",
     "TextTool",
     "VectorNodeEditTool",
     "VectorSelectTool",

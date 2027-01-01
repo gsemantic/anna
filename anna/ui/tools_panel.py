@@ -41,6 +41,7 @@ from ..core.brush import BrushPreset, all_presets, apply_preset, save_user_prese
 # (id, glyph/unicode, tooltip, shortcut, group_id)
 TOOLS = [
     # ── selection ──
+    ("move", "⤢", "Перемещение (V)", "V", "selection"),
     ("select", "⬛", "Выделение (M)", "M", "selection"),
     ("crop", "✂", "Обрезка (C)", "C", "selection"),
     # ── retouch ──
@@ -64,7 +65,7 @@ TOOLS = [
     ("text", "T", "Текст (T)", "T", "vector"),
     ("shape", "▣", "Фигуры (U)", "U", "vector"),
     ("direct_select", "⬚", "Прямое выделение (A)", "A", "vector"),
-    ("path_select", "⬚", "Выделение контура", None, "vector"),
+    ("path_select", "➤", "Выделение контура (Shift+A)", "Shift+A", "vector"),
     ("vector_node_edit", "⏣", "Узловое редактирование (N)", "N", "vector"),
     # ── view ──
     ("hand", "✋", "Рука / Перетаскивание (Space)", "Space", "view"),
@@ -73,7 +74,6 @@ TOOLS = [
 
 HIDDEN_TOOLS: set[str] = {
     "select_lasso", "select_poly_lasso", "select_magic_wand",
-    "direct_select", "path_select",
     "background_eraser", "magic_eraser",
 }
 

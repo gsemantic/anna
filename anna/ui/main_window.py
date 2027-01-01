@@ -443,6 +443,10 @@ class MainWindow(QMainWindow):
         edit_menu.addAction("Выделение → вектор", self._iw_selection_to_vector)
         self._sync_history_actions()
 
+        # --- Изображение ---
+        image_menu = mb.addMenu("&Изображение")
+        image_menu.addAction("Размер холста...", self._canvas_size, "Ctrl+Alt+C")
+
         # --- Текст ---
         text_menu = mb.addMenu("&Текст")
         text_menu.addAction("Новый текстовый слой", self._text_new_layer, "Ctrl+Shift+T")
@@ -914,6 +918,19 @@ class MainWindow(QMainWindow):
         from .filter_gallery import FilterGalleryDialog
         dlg = FilterGalleryDialog(self, canvas)
         if dlg.exec():
+            canvas.refresh()
+
+    def _canvas_size(self) -> None:
+        """Открыть диалог «Размер холста» для активного документа."""
+        canvas = self._active_canvas()
+        if canvas is None or canvas.document is None:
+            return
+        from .canvas_size_dialog import CanvasSizeDialog
+        dlg = CanvasSizeDialog(canvas.document, self)
+        if dlg.exec():
+            canvas._begin_history("Размер холста")
+            dlg.apply_to(canvas.document)
+            canvas._commit_history()
             canvas.refresh()
 
     def _iw_vector_to_raster(self):

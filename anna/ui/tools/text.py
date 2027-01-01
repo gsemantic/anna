@@ -7,12 +7,13 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint
+from PySide6.QtCore import QPoint, QPointF
 from PySide6.QtGui import QTransform
 from PySide6.QtWidgets import QInputDialog
 from PIL import ImageDraw, ImageFont
 
 from .base import Tool
+from ...utils.logger import ui_event
 
 
 class TextTool(Tool):
@@ -38,6 +39,18 @@ class TextTool(Tool):
                 br = obj.bounding_rect()
                 if br.contains(lx, ly) or obj.contains_point(lx, ly):
                     return li, obj
+                # fallback: если bounding rect вырожден (пустой текст), проверяем
+                # по позиции +- половина font_size как радиус попадания
+                if br.width() < 1 or br.height() < 1:
+                    # инвертируем transform объекта для проверки в локальных координатах
+                    inv, ok = obj.transform.inverted()
+                    if ok:
+                        lp = inv.map(QPointF(lx, ly))
+                    else:
+                        lp = QPointF(lx, ly)
+                    fs = max(1.0, getattr(obj, "font_size", 24.0))
+                    if abs(lp.x()) <= fs * 0.8 and abs(lp.y()) <= fs * 0.6:
+                        return li, obj
         return None
 
     def mousePressEvent(self, event) -> None:
@@ -82,6 +95,7 @@ class TextTool(Tool):
             return
 
         # Клик по пустому месту — создаём новый текстовый слой и открываем редактор.
+        ui_event("text.create_new", pos_x=pos.x(), pos_y=pos.y(), active_layer=canvas.document.active)
         layer = canvas.document.layers[canvas.document.active]
         if not layer.is_vector:
             layer = canvas.document.add_vector_layer("Текст")
@@ -140,6 +154,11 @@ class TextTool(Tool):
             geometry={"x": 0.0, "y": 0.0},
             name="Текст",
         )
+        # задаём минимальный bounding rect для пустого текста,
+        # чтобы следующий клик попал в объект, а не создавал новый
+        fs = float(defaults.get("font_size", 24.0))
+        obj.geometry["w"] = fs * 0.8
+        obj.geometry["h"] = fs * 0.6
         obj.transform.translate(pos.x() - layer.x, pos.y() - layer.y)
         layer.vector_objects.append(obj)
         canvas._selected_vector_layer_idx = canvas.document.layers.index(layer)
