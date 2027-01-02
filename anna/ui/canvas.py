@@ -594,6 +594,12 @@ class Canvas(QWidget):
                 painter.drawEllipse(cp.x()-r, cp.y()-r, r*2, r*2)
             except Exception:
                 pass
+        # Индикаторы переполнения текстовых фреймов
+        if self.document:
+            try:
+                self._paint_text_overflow_indicators(painter)
+            except Exception:
+                pass
         # Границы холста (Photoshop-style): тонкая рамка вокруг документа.
         # Рисуется после всей отрисовки (включая инструменты), чтобы быть поверх.
         if self.document:
@@ -3184,6 +3190,45 @@ class Canvas(QWidget):
         self._begin_history("Очистить")
         self.clear_content()
         self._commit_history()
+
+    def _paint_text_overflow_indicators(self, painter) -> None:
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QPen, QColor, QFont
+        z = self._zoom
+        ox = self._pan_offset.x()
+        oy = self._pan_offset.y()
+        for layer in self.document.layers:
+            if not getattr(layer, "visible", True) or getattr(layer, "kind", "") != "vector":
+                continue
+            for obj in getattr(layer, "vector_objects", []) or []:
+                if getattr(obj, "kind", "") != "text":
+                    continue
+                if not getattr(obj, "frame_overflow", False):
+                    continue
+                if getattr(obj, "thread_next_id", None) is not None:
+                    continue
+                ar = getattr(obj, "area_rect", None)
+                if ar is None:
+                    continue
+                try:
+                    rr = obj.transform.mapRect(ar)
+                except Exception:
+                    rr = ar
+                x = (rr.x() + layer.x) * z + ox
+                y = (rr.y() + layer.y) * z + oy
+                w = rr.width() * z
+                h = rr.height() * z
+                fs = max(8.0, getattr(obj, "font_size", 12.0) * z)
+                size = max(10.0, fs * 0.9)
+                rx = x + w - size - 2
+                ry = y + h - size - 2
+                painter.setBrush(QColor(220, 40, 40, 220))
+                painter.setPen(QPen(QColor(255, 255, 255), 1))
+                painter.drawRect(int(rx), int(ry), int(size), int(size))
+                painter.setPen(QColor(255, 255, 255))
+                f = QFont("DejaVu Sans", max(8, int(size * 0.7)))
+                painter.setFont(f)
+                painter.drawText(int(rx), int(ry), int(size), int(size), int(Qt.AlignCenter), "+")
 
     def _paint(self, p0: QPoint, p1: QPoint) -> None:
         """Устарел — вынесено в BrushTool. Прокси для обратной совместимости."""

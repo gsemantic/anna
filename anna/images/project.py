@@ -156,7 +156,9 @@ def _obj_to_dict(o: VectorObject) -> dict:
         "start_offset": getattr(o, "start_offset", 0.0),
         "warp_mode": getattr(o, "warp_mode", "none"),
         "warp_value": getattr(o, "warp_value", 0.0),
-        "warp_horizontal": getattr(o, "warp_horizontal", True),
+        "frame_overflow": getattr(o, "frame_overflow", False),
+        "thread_next_id": getattr(o, "thread_next_id", None),
+        "thread_prev_id": getattr(o, "thread_prev_id", None),
     }
 
 
@@ -201,7 +203,9 @@ def _obj_from_dict(d: dict) -> VectorObject:
         start_offset=float(d.get("start_offset", 0.0)),
         warp_mode=d.get("warp_mode", "none"),
         warp_value=float(d.get("warp_value", 0.0)),
-        warp_horizontal=bool(d.get("warp_horizontal", True)),
+        frame_overflow=bool(d.get("frame_overflow", False)),
+        thread_next_id=d.get("thread_next_id"),
+        thread_prev_id=d.get("thread_prev_id"),
     )
     if not o.path and o.kind == "path":
         o.path = None

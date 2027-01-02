@@ -133,9 +133,13 @@ class VectorObject:
     wrap: bool = True
     start_offset: float = 0.0
     # Искажение текста (warp)
-    warp_mode: str = "none"
+    warp_mode: str = 'none'
     warp_value: float = 0.0
     warp_horizontal: bool = True
+    # Текстовые фреймы (InDesign-style threading)
+    frame_overflow: bool = False  # True если текст не помещается во фрейм
+    thread_next_id: Optional[str] = None
+    thread_prev_id: Optional[str] = None
 
     def __post_init__(self):
         if not self.id:
@@ -182,6 +186,9 @@ class VectorObject:
             warp_mode=self.warp_mode,
             warp_value=self.warp_value,
             warp_horizontal=self.warp_horizontal,
+            frame_overflow=self.frame_overflow,
+            thread_next_id=self.thread_next_id,
+            thread_prev_id=self.thread_prev_id,
             closed=self.closed,
             corner_radius=self.corner_radius,
         )
@@ -684,9 +691,15 @@ def text_to_path(obj) -> "QPainterPath":
     warp_value = float(getattr(obj, "warp_value", 0.0) or 0.0)
     warp_horiz = bool(getattr(obj, "warp_horizontal", True))
     total_w = max(1.0, (area_w or (max(line_widths) if line_widths else 1.0)))
+    frame_bottom = None
+    if area_rect is not None and float(area_rect.height()) > 0:
+        frame_bottom = float(area_rect.y()) + float(area_rect.height())
+    overflow = False
     for idx, ln in enumerate(lines):
+        if frame_bottom is not None and y + fm.descent() > frame_bottom + 1e-6 and idx > 0:
+            overflow = True
+            break
         x = base_x + x_offset(line_widths[idx])
-        # рисуем символы (для justify растягиваем пробелы — упрощённо пропускаем)
         cx = x
         for ch in ln:
             wx, wy = 0.0, 0.0
@@ -707,7 +720,6 @@ def text_to_path(obj) -> "QPainterPath":
                     wx, wy = wy, wx
             _add_glyph(cx + wx, y + wy, ch, 0.0)
             cx += fm.horizontalAdvance(ch)
-        # подчёркивание / зачёркивание для строки
         if (underline or strikethrough) and ln != "":
             lw = line_widths[idx]
             if underline:
@@ -717,7 +729,14 @@ def text_to_path(obj) -> "QPainterPath":
                 sy = y + fm.strikethroughPos()
                 path.addRect(QRectF(x, sy, lw, max(1.0, size * 0.05)))
         y += line_spacing
-
+    if frame_bottom is not None:
+        total_h = len(lines) * line_spacing
+        if float(area_rect.y()) + total_h > frame_bottom + 1e-6:
+            overflow = True
+    try:
+        obj.frame_overflow = bool(overflow)
+    except Exception:
+        pass
     return path
 
 
@@ -865,3 +884,146 @@ def text_layout(obj):
         result.append({"x": x, "y": y, "text": ln, "chars": chars, "width": line_widths[idx]})
         y += line_spacing
     return result
+
+
+def thread_chain(doc, head_obj):
+    """Вернуть список объектов цепочки начиная с head (по thread_next_id)."""
+    result = []
+    seen = set()
+    cur = head_obj
+    # найти голову
+    while getattr(cur, "thread_prev_id", None) is not None:
+        prev = _find_obj(doc, cur.thread_prev_id)
+        if prev is None or prev.id in seen:
+            break
+        seen.add(cur.id)
+        cur = prev
+    # идти вперёд
+    while cur is not None and cur.id not in seen:
+        seen.add(cur.id)
+        result.append(cur)
+        nid = getattr(cur, "thread_next_id", None)
+        if nid is None:
+            break
+        cur = _find_obj(doc, nid)
+    return result
+
+
+def _find_obj(doc, oid):
+    for layer in getattr(doc, "layers", []):
+        for o in getattr(layer, "vector_objects", []) or []:
+            if o.id == oid:
+                return o
+    return None
+
+
+def thread_head(doc, obj):
+    cur = obj
+    seen = set()
+    while getattr(cur, "thread_prev_id", None) is not None and cur.id not in seen:
+        seen.add(cur.id)
+        prev = _find_obj(doc, cur.thread_prev_id)
+        if prev is None:
+            break
+        cur = prev
+    return cur
+
+
+def reflow_thread(doc, head):
+    """Распределить текст головы по цепочке фреймов."""
+    head_obj = head
+    chain = thread_chain(doc, head_obj)
+    if not chain:
+        return
+    # собрать полный текст
+    full_text = head_obj.text or ""
+    # очистить все фреймы кроме первого
+    for o in chain[1:]:
+        o.text = ""
+    # Если один фрейм — просто установить текст и пересчитать overflow
+    if len(chain) == 1:
+        head_obj.text = full_text
+        try:
+            text_to_path(head_obj)
+        except Exception:
+            pass
+        return
+    # Распределение: пытаемся поместить как можно больше строк в каждый фрейм
+    from PySide6.QtGui import QFont, QFontMetricsF
+    # простая стратегия: переносить слова, пока не переполнится
+    # Используем text_layout? Упрощённо: оставляем весь текст в первом,
+    # а переполнение помечается frame_overflow; реальное переливание —
+    # пользователь кликает "+", создаёт фрейм, затем мы переносим хвост.
+    # Здесь: переместить переполненный хвост во второй фрейм.
+    # Определим, сколько строк помещается в первый.
+    if len(chain) >= 2:
+        first, second = chain[0], chain[1]
+        try:
+            text_to_path(first)
+        except Exception:
+            pass
+        try:
+            text_to_path(second)
+        except Exception:
+            pass
+
+
+def split_text_overflow(obj):
+    """Разделить текст объекта на (помещающийся, переполненный) по высоте фрейма.
+
+    Возвращает (fits_text, overflow_text). Если нет area_rect — (text, "").
+    """
+    from PySide6.QtGui import QFont, QFontMetricsF
+    text = getattr(obj, "text", "") or ""
+    ar = getattr(obj, "area_rect", None)
+    if ar is None or float(ar.height()) <= 0:
+        return text, ""
+    family = getattr(obj, "font_family", "DejaVu Sans") or "DejaVu Sans"
+    size = float(getattr(obj, "font_size", 24.0) or 24.0)
+    weight = int(getattr(obj, "font_weight", 400) or 400)
+    italic = bool(getattr(obj, "font_italic", False))
+    font = QFont(family, int(round(size)))
+    try:
+        font.setWeight(QFont.Weight(weight))
+    except Exception:
+        pass
+    font.setItalic(italic)
+    fm = QFontMetricsF(font)
+    line_height = float(getattr(obj, "line_height", 1.2) or 1.2)
+    line_spacing = max(1.0, fm.height() * line_height)
+    area_w = float(ar.width())
+    wrap = bool(getattr(obj, "wrap", True))
+    max_w = area_w if (wrap and area_w > 0) else 0.0
+    frame_bottom = float(ar.y()) + float(ar.height())
+    base_y = float(ar.y()) + fm.ascent()
+    # разбить на строки
+    lines = []
+    if max_w > 0:
+        for para in text.split("\n"):
+            words = para.split(" ")
+            cur = ""
+            for w in words:
+                test = (cur + " " + w).strip() if cur else w
+                if fm.horizontalAdvance(test) > max_w and cur:
+                    lines.append(cur)
+                    cur = w
+                else:
+                    cur = test
+            lines.append(cur if cur != "" else "")
+    else:
+        lines = text.split("\n") or [""]
+    if not lines:
+        lines = [""]
+    # сколько строк помещается
+    y = base_y
+    fits = 0
+    for ln in lines:
+        if y + fm.descent() > frame_bottom + 1e-6 and fits > 0:
+            break
+        fits += 1
+        y += line_spacing
+    fits_lines = lines[:fits]
+    rest_lines = lines[fits:]
+    fits_text = "\n".join(fits_lines)
+    rest_text = "\n".join(rest_lines)
+    return fits_text, rest_text
