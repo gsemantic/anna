@@ -44,6 +44,8 @@ class DirectSelectTool(Tool):
         canvas = self.canvas
         if event.button() != Qt.LeftButton:
             return
+        if getattr(canvas, "_text_edit_widget", None) is not None:
+            canvas.commit_text_edit()
         pos = canvas._to_image_pos(event.position().toPoint())
         hit = self._hit(pos)
         if hit is not None:
@@ -77,7 +79,7 @@ class DirectSelectTool(Tool):
         tr = QTransform(self._orig_transform)
         tr.translate(dx, dy)
         obj.transform = tr
-        canvas.update()
+        canvas.refresh()
         event.accept()
 
     def mouseReleaseEvent(self, event):
@@ -85,6 +87,7 @@ class DirectSelectTool(Tool):
         if self._dragging:
             self._dragging = False
             canvas._commit_history()
+            canvas.refresh()
             ui_event("direct_select.drag_end")
         canvas.update()
         event.accept()

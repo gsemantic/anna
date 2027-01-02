@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -35,10 +36,11 @@ class TextFormatDialog(QDialog):
 
         lay = QVBoxLayout(self)
 
-        self.text_edit = QPlainTextEdit()
-        self.text_edit.setPlainText(getattr(obj, "text", "") if obj is not None else defaults.get("text", "Текст"))
-        lay.addWidget(QLabel("Текст:"))
-        lay.addWidget(self.text_edit)
+        # Текстовый блок в диалоге не нужен: текст редактируется на холсте в реальном времени.
+        # self.text_edit = QPlainTextEdit()
+        # self.text_edit.setPlainText(getattr(obj, "text", "") if obj is not None else defaults.get("text", "Текст"))
+        # lay.addWidget(QLabel("Текст:"))
+        # lay.addWidget(self.text_edit)
 
         form = QFormLayout()
 
@@ -206,7 +208,12 @@ class TextFormatDialog(QDialog):
             self.wrap_cb.setChecked(bool(defaults.get("wrap", True)))
         form.addRow(self.wrap_cb)
 
-        lay.addLayout(form)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        form_widget = QWidget()
+        form_widget.setLayout(form)
+        scroll.setWidget(form_widget)
+        lay.addWidget(scroll, 1)
 
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         btns.accepted.connect(self.accept)
@@ -226,7 +233,8 @@ class TextFormatDialog(QDialog):
             self._update_color_btn()
 
     def apply_to(self, obj) -> None:
-        obj.text = self.text_edit.toPlainText()
+        # Текст редактируется на холсте; в диалоге не перезаписываем.
+        # obj.text = self.text_edit.toPlainText()
         obj.font_family = self.font_combo.currentFont().family()
         obj.font_size = float(self.size_spin.value())
         obj.font_weight = 700 if self.bold_cb.isChecked() else 400
@@ -261,3 +269,5 @@ class TextFormatDialog(QDialog):
         obj.wrap = self.wrap_cb.isChecked()
         if obj.style is not None:
             obj.style.fill_color = (self._color.red(), self._color.green(), self._color.blue(), self._color.alpha())
+            obj.style.stroke_color = (self._color.red(), self._color.green(), self._color.blue(), self._color.alpha())
+            obj.style.stroke_width = 0.0

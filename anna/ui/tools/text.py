@@ -7,11 +7,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QPointF
-from PySide6.QtGui import QTransform
-from PySide6.QtWidgets import QInputDialog
-from PIL import ImageDraw, ImageFont
-
+from PySide6.QtCore import QPointF
 from .base import Tool
 from ...utils.logger import ui_event
 
@@ -21,7 +17,6 @@ class TextTool(Tool):
 
     def __init__(self, canvas):
         super().__init__(canvas)
-        self._drag = None
 
     def _hit_text(self, pos):
         doc = self.canvas.document
@@ -39,16 +34,20 @@ class TextTool(Tool):
                 br = obj.bounding_rect()
                 if br.contains(lx, ly) or obj.contains_point(lx, ly):
                     return li, obj
-                # fallback: если bounding rect вырожден (пустой текст), проверяем
-                # по позиции +- половина font_size как радиус попадания
+                # fallback: расширенная зона попадания — ± font_size по горизонтали,
+                # ± font_size/2 по вертикали (чтобы не промахиваться мимо маленького bounding_rect)
+                fs = max(1.0, getattr(obj, "font_size", 24.0))
+                expanded = br.adjusted(-fs * 0.6, -fs * 0.5, fs * 0.6, fs * 0.5)
+                if expanded.contains(lx, ly):
+                    return li, obj
+                # пустой текст (br вырожден) — по локальным координатам
                 if br.width() < 1 or br.height() < 1:
-                    # инвертируем transform объекта для проверки в локальных координатах
                     inv, ok = obj.transform.inverted()
                     if ok:
+                        from PySide6.QtCore import QPointF
                         lp = inv.map(QPointF(lx, ly))
                     else:
                         lp = QPointF(lx, ly)
-                    fs = max(1.0, getattr(obj, "font_size", 24.0))
                     if abs(lp.x()) <= fs * 0.8 and abs(lp.y()) <= fs * 0.6:
                         return li, obj
         return None
@@ -57,10 +56,18 @@ class TextTool(Tool):
         canvas = self.canvas
         if not canvas.document:
             return
-        # Если открыт редактор текста — клик финализирует его, не создаёт новый слой.
+        # Если открыт редактор текста — клик вне текстового объекта финализирует,
+        # клик внутри объекта пропускается к QTextEdit (он сам ставит курсор).
         if getattr(canvas, "_text_edit_widget", None) is not None:
-            canvas.commit_text_edit()
-            event.accept()
+            pos = canvas._to_image_pos(event.position().toPoint())
+            hit = self._hit_text(pos)
+            if hit is None:
+                # клик вне текста — коммит
+                canvas.commit_text_edit()
+                event.accept()
+                return
+            # клик по тексту — пропускаем событие к QTextEdit, не трогаем
+            event.ignore()
             return
         pos = canvas._to_image_pos(event.position().toPoint())
         hit = self._hit_text(pos)
@@ -82,15 +89,8 @@ class TextTool(Tool):
                 canvas._commit_history()
                 event.accept()
                 return
-            # подготовка к возможному перетаскиванию; редактор откроется при отпускании без движения
-            self._drag = {
-                "li": li,
-                "oid": obj.id,
-                "start": pos,
-                "orig": QTransform(obj.transform),
-                "moved": False,
-                "history": False,
-            }
+            # сразу открыть редактор (как Photoshop — клик = вход в редактирование)
+            canvas.begin_text_edit(li, obj)
             event.accept()
             return
 
@@ -171,46 +171,7 @@ class TextTool(Tool):
         return
 
     def mouseMoveEvent(self, event) -> None:
-        canvas = self.canvas
-        d = self._drag
-        if not d or not canvas.document:
-            return
-        pos = canvas._to_image_pos(event.position().toPoint())
-        dx = pos.x() - d["start"].x()
-        dy = pos.y() - d["start"].y()
-        if not d["moved"] and (abs(dx) > 3 or abs(dy) > 3):
-            d["moved"] = True
-            if not d["history"]:
-                canvas._begin_history("Перемещение текста")
-                d["history"] = True
-        if d["moved"]:
-            layer = canvas.document.layers[d["li"]]
-            obj = next((o for o in layer.vector_objects if o.id == d["oid"]), None)
-            if obj is not None:
-                obj.transform = QTransform(d["orig"])
-                obj.transform.translate(dx, dy)
-                canvas.refresh()
-        event.accept()
+        pass
 
     def mouseReleaseEvent(self, event) -> None:
-        canvas = self.canvas
-        d = self._drag
-        self._drag = None
-        if d is None:
-            event.accept()
-            return
-        if d["moved"] and d["history"]:
-            canvas._commit_history()
-            event.accept()
-            return
-        # Клик без движения — открыть редактор.
-        li = d["li"]
-        oid = d["oid"]
-        if not (0 <= li < len(canvas.document.layers)):
-            event.accept()
-            return
-        layer = canvas.document.layers[li]
-        obj = next((o for o in layer.vector_objects if o.id == oid), None)
-        if obj is not None:
-            canvas.begin_text_edit(li, obj)
         event.accept()

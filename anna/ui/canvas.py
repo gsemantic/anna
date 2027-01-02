@@ -99,6 +99,12 @@ class Canvas(QWidget):
     def __init__(self, document: ImageDocument | None = None) -> None:
         super().__init__()
         self.document = document
+        try:
+            from ..core.events import bus
+            bus.subscribe("document.changed", self._on_document_changed)
+            bus.subscribe("layer.removing", self._on_layer_removing)
+        except Exception:
+            pass
         self.tool = "hand"  # select, brush, eraser, picker, hand
         self._spring_tool = None
         self._tools: dict[str, Tool] = {}
@@ -482,6 +488,26 @@ class Canvas(QWidget):
             g.pos = float(x_img)
         self.update()
         self.guidesChanged.emit()
+
+    def _on_document_changed(self, event=None) -> None:
+        # Если удалили слой/объект, к которому привязан overlay-редактор текста —
+        # закрываем его, иначе надпись «висит» поверх холста.
+        try:
+            if self._text_edit_widget is not None and self.document is not None:
+                li = getattr(self, "_text_edit_layer_idx", -1)
+                oid = getattr(self, "_text_edit_obj_id", "")
+                stale = not (0 <= li < len(self.document.layers))
+                if not stale:
+                    layer = self.document.layers[li]
+                    stale = not any(getattr(o, "id", None) == oid for o in getattr(layer, "vector_objects", []))
+                if stale:
+                    self.cancel_text_edit()
+        except Exception:
+            pass
+        try:
+            self.refresh()
+        except Exception:
+            pass
 
     def refresh(self, smooth: bool = True) -> None:
         """Перестроить pixmap из документа и перерисовать.
@@ -1007,6 +1033,17 @@ class Canvas(QWidget):
             self._cache_base_and_layer()
             self.setCursor(Qt.ClosedHandCursor)
             return
+        # Если открыт редактор текста — даём Qt пробросить событие к нему;
+        # если клик вне редактора — коммитим через инструмент
+        if self._text_edit_widget is not None:
+            child = self.childAt(event.position().toPoint())
+            if child is self._text_edit_widget:
+                super().mousePressEvent(event)
+                return
+            # клик вне текста — коммитим
+            if self._active_tool is not None and self.tool == "text":
+                self._active_tool.mousePressEvent(event)
+                return
         # Делегирование зарегистрированному инструменту
         if self._active_tool is not None and self.tool in self._tools:
             self._active_tool.mousePressEvent(event)
@@ -1122,6 +1159,12 @@ class Canvas(QWidget):
             hit = vs._hit(pos)
             if hit is not None:
                 li, o = hit
+                if getattr(o, "kind", "") == "text":
+                    self._selected_vector_layer_idx = li
+                    self._selected_vector_obj_id = o.id
+                    self.begin_text_edit(li, o)
+                    event.accept()
+                    return
                 self._selected_vector_layer_idx = li
                 self._selected_vector_obj_id = o.id
                 self.set_tool("vector_node_edit")
@@ -3296,53 +3339,59 @@ class Canvas(QWidget):
         self._begin_history("Текст")
         self._text_edit_layer_idx = layer_idx
         self._text_edit_obj_id = obj.id
+        # Скрыть исходный текстовый объект, чтобы он не дублировался
+        # с overlay-редактором (QTextEdit) поверх холста.
+        try:
+            obj.visible = False
+        except Exception:
+            pass
+        try:
+            self.refresh()
+        except Exception:
+            pass
         from PySide6.QtGui import QFont, QColor
         edit = QTextEdit(self)
-        font = QFont(obj.font_family, int(round(obj.font_size)))
+        # Шрифт в экранных координатах (scaled на zoom)
+        z = self._zoom
+        font = QFont(obj.font_family)
+        font.setPointSizeF(max(1.0, float(obj.font_size) * z))
         font.setWeight(__import__("PySide6.QtGui", fromlist=["QFont"]).QFont.Weight(obj.font_weight))
         font.setItalic(bool(obj.font_italic))
         edit.setFont(font)
         fc = obj.style.fill_color if obj.style is not None else None
         if fc is not None:
-            edit.setStyleSheet("QTextEdit { color: %s; background: transparent; border: 1px dashed #6699ff; }" % QColor(fc[0], fc[1], fc[2]).name())
+            cname = QColor(fc[0], fc[1], fc[2]).name()
+            edit.setStyleSheet(
+                "QTextEdit { color: %s; background: transparent; border: 1px dashed #6699ff; }"
+                % cname
+            )
         else:
             edit.setStyleSheet("QTextEdit { background: transparent; border: 1px dashed #6699ff; }")
         edit.setPlainText(obj.text)
-        # геометрия
+        # геометрия в экранных координатах
         r = obj.bounding_rect()
-        z = self._zoom
         ox = self._pan_offset.x()
         oy = self._pan_offset.y()
         layer = self.document.layers[layer_idx]
         x = int((r.x() + layer.x) * z) + ox
         y = int((r.y() + layer.y) * z) + oy
-        # Рамка должна расти вместе с текстом: автоподгонка размера по содержимому.
-        edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        edit.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
-        # начальная ширина — чуть шире bbox, но не меньше 120 px
-        base_w = max(120, int(r.width() * z) + 20)
-        base_h = max(40, int(r.height() * z) + 10)
+        base_w = max(60, int(r.width() * z) + 12)
+        base_h = max(30, int(r.height() * z) + 8)
         edit.setMinimumSize(base_w, base_h)
         edit.setGeometry(x, y, base_w, base_h)
-        # Авто-рост: при изменении текста пересчитываем высоту/ширину по документу.
+        edit.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
+        edit.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        edit.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        # Авто-рост: при изменении текста расширяем рамку
         def _update_size():
             try:
-                doc = edit.document()
-                doc.setTextWidth(-1)
-                doc_size = doc.size()
                 fm = edit.fontMetrics()
                 lines = edit.toPlainText().split("\n") or [""]
                 max_line_w = max((fm.horizontalAdvance(ln) for ln in lines), default=0)
-                desired_h_lines = len(lines) * fm.height() + 12
-                doc_size = doc.size()
-                if doc_size.height() > 0:
-                    desired_h_lines = max(desired_h_lines, int(doc_size.height()))
-                desired_w = max(base_w, int(max_line_w + 24))
-                desired_h = max(base_h, desired_h_lines)
-                desired_w = min(desired_w, 2000)
-                desired_h = min(desired_h, 2000)
+                desired_w = max(base_w, int(max_line_w + 16))
+                desired_h = max(base_h, len(lines) * fm.height() + 8)
                 geo = edit.geometry()
-                edit.setGeometry(geo.x(), geo.y(), max(base_w, desired_w), max(base_h, desired_h))
+                edit.setGeometry(geo.x(), geo.y(), desired_w, desired_h)
             except Exception:
                 pass
         try:
@@ -3373,6 +3422,10 @@ class Canvas(QWidget):
                 obj = next((o for o in layer.vector_objects if o.id == oid), None)
                 if obj is not None:
                     obj.text = edit.toPlainText()
+                    try:
+                        obj.visible = True
+                    except Exception:
+                        pass
                     # Применить перемещение/масштаб рамки к текстовому объекту
                     try:
                         z = self._zoom
@@ -3419,6 +3472,17 @@ class Canvas(QWidget):
 
     def cancel_text_edit(self) -> None:
         edit = self._text_edit_widget
+        # восстановить видимость текстового объекта
+        try:
+            li = self._text_edit_layer_idx
+            oid = self._text_edit_obj_id
+            if self.document and 0 <= li < len(self.document.layers):
+                layer = self.document.layers[li]
+                obj = next((o for o in layer.vector_objects if o.id == oid), None)
+                if obj is not None:
+                    obj.visible = True
+        except Exception:
+            pass
         if edit is None:
             return
         try:

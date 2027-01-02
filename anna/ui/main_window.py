@@ -1242,7 +1242,7 @@ class MainWindow(QMainWindow):
             text="",
             font_family="DejaVu Sans",
             font_size=24.0,
-            style=VectorStyle(fill_color=(0, 0, 0, 255)),
+            style=VectorStyle(fill_color=(0, 0, 0, 255), stroke_color=(0, 0, 0, 255), stroke_width=0.0),
             geometry={"x": 0.0, "y": 0.0},
             name="Текст",
         )

@@ -382,6 +382,11 @@ class VectorObject:
         self.path = self.from_nodes()
 
     def contains_point(self, x: float, y: float) -> bool:
+        # Для текста хит-тест по bounding rect (глифы тонкие, иначе промах).
+        if self.kind == "text":
+            br = self.bounding_rect()
+            tol = max(2.0, float(self.font_size) * 0.25)
+            return br.adjusted(-tol, -tol, tol, tol).contains(QPointF(x, y))
         p = self.to_path()
         if p.isEmpty():
             return False
@@ -417,6 +422,8 @@ def render_vector_layer(layer, doc_width: int, doc_height: int) -> PILImage.Imag
         painter.setBrush(obj.style.to_qbrush())
         p = obj.to_path()
         if obj.style.fill_color is not None:
+            if obj.kind == "text":
+                painter.setPen(Qt.NoPen)
             painter.drawPath(p)
         else:
             painter.strokePath(p, obj.style.to_qpen())
