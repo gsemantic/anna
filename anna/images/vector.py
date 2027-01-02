@@ -210,15 +210,19 @@ class VectorObject:
             x1, y1 = float(g.get("x1", 0)), float(g.get("y1", 0))
             r = QRectF(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0))
         elif self.kind == "text":
-            try:
-                from anna.images.vector import text_to_path as _ttp
-                r = _ttp(self).boundingRect()
-                if r.isEmpty():
+            ar = getattr(self, "area_rect", None)
+            if ar is not None and float(ar.width()) > 0 and float(ar.height()) > 0:
+                r = QRectF(ar)
+            else:
+                try:
+                    from anna.images.vector import text_to_path as _ttp
+                    r = _ttp(self).boundingRect()
+                    if r.isEmpty():
+                        text_len = max(1, len(self.text))
+                        r = QRectF(0, 0, max(1.0, self.font_size * 0.6 * text_len), self.font_size * 1.2)
+                except Exception:
                     text_len = max(1, len(self.text))
                     r = QRectF(0, 0, max(1.0, self.font_size * 0.6 * text_len), self.font_size * 1.2)
-            except Exception:
-                text_len = max(1, len(self.text))
-                r = QRectF(0, 0, max(1.0, self.font_size * 0.6 * text_len), self.font_size * 1.2)
         else:
             r = QRectF()
         # применяем transform

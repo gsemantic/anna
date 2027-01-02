@@ -1259,6 +1259,17 @@ class MainWindow(QMainWindow):
         canvas, obj = self._text_selected_obj()
         if canvas is None or obj is None:
             return
+        was_editing = getattr(canvas, "_text_edit_widget", None) is not None
+        saved_li = getattr(canvas, "_text_edit_layer_idx", -1)
+        saved_oid = getattr(canvas, "_text_edit_obj_id", "")
+        if was_editing:
+            try:
+                canvas.commit_text_edit()
+            except Exception:
+                pass
+            canvas, obj = self._text_selected_obj()
+            if canvas is None or obj is None:
+                return
         canvas._begin_history("Текст")
         try:
             from ..ui.text_dialog import TextFormatDialog
@@ -1269,6 +1280,17 @@ class MainWindow(QMainWindow):
             pass
         canvas.refresh()
         canvas._commit_history()
+        if was_editing:
+            try:
+                li = saved_li
+                oid = saved_oid or getattr(obj, "id", "")
+                if 0 <= li < len(canvas.document.layers):
+                    layer = canvas.document.layers[li]
+                    o = next((x for x in layer.vector_objects if x.id == oid), None)
+                    if o is not None:
+                        canvas.begin_text_edit(li, o)
+            except Exception:
+                pass
 
     def _text_font(self) -> None:
         self._text_format()

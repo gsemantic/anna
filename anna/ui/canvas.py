@@ -3471,6 +3471,24 @@ class Canvas(QWidget):
                         obj.visible = True
                     except Exception:
                         pass
+                    try:
+                        z = self._zoom
+                        f = edit.font()
+                        obj.font_family = f.family() or obj.font_family
+                        obj.font_size = max(1.0, float(f.pointSizeF()) / max(0.01, z))
+                        obj.font_weight = int(f.weight())
+                        obj.font_italic = bool(f.italic())
+                    except Exception:
+                        pass
+                    try:
+                        from PySide6.QtGui import QPalette
+                        c = edit.palette().color(QPalette.Text)
+                        if c.isValid() and obj.style is not None:
+                            obj.style.fill_color = (c.red(), c.green(), c.blue(), c.alpha())
+                            obj.style.stroke_color = (c.red(), c.green(), c.blue(), c.alpha())
+                            obj.style.stroke_width = 0.0
+                    except Exception:
+                        pass
                     # Применить перемещение/масштаб рамки к текстовому объекту
                     try:
                         z = self._zoom
